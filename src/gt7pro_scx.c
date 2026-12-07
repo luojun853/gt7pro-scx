@@ -89,9 +89,8 @@ int of_find_node_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 		return 0;
 
 	if (regs->regs[0] == 0) {
-		unsigned int hits = READ_ONCE(dt_hits) + 1;
+		unsigned int hits = __atomic_add_fetch(&dt_hits, 1, __ATOMIC_RELAXED);
 		regs->regs[0] = (u64)&virtual_hmbird_node;
-		WRITE_ONCE(dt_hits, hits);
 		if (READ_ONCE(observe) && hits <= 32)
 			pr_info("dt_hook: returned virtual HMBIRD_OGKI node (hits=%u)\n", hits);
 	}
@@ -683,6 +682,11 @@ int __init init_module(void)
 	}
 	of_krp_registered = true;
 
+	if (!READ_ONCE(enabled)) {
+		pr_info("enabled=0 (dry-run): read-only validation passed and kretprobe registered; skipping vmlinux/vendor_boot mutations\n");
+		return 0;
+	}
+
 	ret = setup_vmlinux_control_plane(vm_ver);
 	if (ret < 0)
 		goto err_rollback;
@@ -725,7 +729,8 @@ err_rollback:
 
 void __exit cleanup_module(void)
 {
-	u32 scx_en = 0;
+	int scx_en = 1;
+	bool scx_en_ok = false;
 
 	/*
 	 * Controlled-debugging unload only: delayed callers (e.g. syna_dev_isr,
@@ -741,18 +746,19 @@ void __exit cleanup_module(void)
 		of_krp_registered = false;
 	}
 
-	if (g_vctx.scx_enable_addr)
-		copy_from_kernel_nofault(&scx_en, (const void *)g_vctx.scx_enable_addr, sizeof(scx_en));
+	if (g_vctx.scx_enable_addr &&
+	    copy_from_kernel_nofault(&scx_en, (const void *)g_vctx.scx_enable_addr, sizeof(scx_en)) == 0)
+		scx_en_ok = true;
 
 	/*
 	 * Note: WALT/SA pointers target permanent vmlinux/walt_rq structures (never
 	 * memory inside this LKM), so leaving them valid avoids any SMP NULL-deref
-	 * race on unload. Only remove procfs when SCX is inactive, and restore
-	 * vm_hmbird_ver_addr (while keeping shadow_tick_timer_init_flag intact) so
-	 * a subsequent insmod rebuilds /proc/hmbird_sched without re-running
-	 * shadow_tick_timer_init().
+	 * race on unload. Only remove procfs when SCX is verified inactive, and
+	 * restore vm_hmbird_ver_addr (while keeping shadow_tick_timer_init_flag
+	 * intact) so a subsequent insmod rebuilds /proc/hmbird_sched without
+	 * re-running shadow_tick_timer_init().
 	 */
-	if (we_created_procfs && scx_en == 0) {
+	if (we_created_procfs && scx_en_ok && scx_en == 0) {
 		remove_proc_subtree("hmbird_sched", NULL);
 		we_created_procfs = false;
 		if (we_patched_vm_ver && g_vctx.vm_hmbird_ver_addr) {
@@ -761,6 +767,6 @@ void __exit cleanup_module(void)
 		}
 	}
 
-	pr_info("cleanup_module unloaded (dt_hits=%u scx_enable=%u)\n",
-		READ_ONCE(dt_hits), scx_en);
+	pr_info("cleanup_module unloaded (dt_hits=%u scx_enable=%d scx_read_ok=%d)\n",
+		__atomic_load_n(&dt_hits, __ATOMIC_RELAXED), scx_en, (int)scx_en_ok);
 }
