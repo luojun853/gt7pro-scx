@@ -59,10 +59,10 @@ static struct device_node virtual_hmbird_node = {
 	.properties = &virtual_hmbird_prop,
 };
 
-struct of_probe_ctx {
-	u8 matched;
-};
-
+/*
+ * Returning non-zero from entry_handler prevents kretprobes from arming the
+ * return instance, so of_find_node_ret() only runs on exact path matches.
+ */
 int of_find_node_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	const char *path = (const char *)regs->regs[0];
@@ -78,15 +78,12 @@ int of_find_node_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 	if (strncmp(buf, TARGET_DT_PATH, TARGET_DT_PATH_LEN + 1) != 0)
 		return 1;
 
-	((struct of_probe_ctx *)ri->data)->matched = 1;
 	return 0;
 }
 
 int of_find_node_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	struct of_probe_ctx *ctx = (struct of_probe_ctx *)ri->data;
-
-	if (!ctx->matched || !READ_ONCE(enabled))
+	if (!READ_ONCE(enabled))
 		return 0;
 
 	if (regs->regs[0] == 0) {
@@ -102,7 +99,7 @@ static struct kretprobe of_find_krp = {
 	.kp.symbol_name = "of_find_node_opts_by_path",
 	.entry_handler  = of_find_node_entry,
 	.handler        = of_find_node_ret,
-	.data_size      = sizeof(struct of_probe_ctx),
+	.data_size      = 0,
 	.maxactive      = 32,
 };
 
