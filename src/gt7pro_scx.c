@@ -592,8 +592,14 @@ static int apply_vendor_boot_patches(void)
 		u64 *p_win = (u64 *)(g_vplan.cpu_hrq[cpu] + HRQ_OFF_PREV_WINDOW_SIZE);
 
 		if (READ_ONCE(*p_sum) == 0 || READ_ONCE(*p_win) == 0) {
-			WRITE_ONCE(*p_sum, target_sum);
+			/*
+			 * get_hmbird_cpu_util() checks prev_runnable_sum_fixed (+0xb0)
+			 * for NULL and then unconditionally dereferences
+			 * prev_window_size (+0xb8). Publish *p_win BEFORE *p_sum.
+			 */
 			WRITE_ONCE(*p_win, target_win);
+			smp_wmb();
+			WRITE_ONCE(*p_sum, target_sum);
 			WRITE_ONCE(hrq_cpus_patched, READ_ONCE(hrq_cpus_patched) + 1);
 		}
 	}
