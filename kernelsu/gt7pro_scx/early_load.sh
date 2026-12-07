@@ -10,7 +10,11 @@ DISABLE_SYNCED="$STAGE_DIR/disabled_synced"
 REENABLE_MARKER="$STAGE_DIR/reenable_pending_boot_id"
 LOG_FILE="$STAGE_DIR/boot.log"
 PREV_LOG="$STAGE_DIR/boot.prev.log"
+CRASH_LOG="$STAGE_DIR/crash-evidence.log"
+PREV_CRASH_LOG="$STAGE_DIR/crash-evidence.prev.log"
 CONF_FILE="$STAGE_DIR/profile.conf"
+PROP_FILE="$STAGE_DIR/module.prop"
+DMESG_FILTER='gt7pro_scx|hmbird|sched_walt|sched_assist|game_opt|scx'
 
 EXPECTED_KERNEL_RELEASE="6.6.118-android15-8-gb1422e39c313-abogki552867473-4k"
 EXPECTED_WALT_BUILD_ID="863d09ca8f4e1e9d130c1835fc2f1bd1ec6b8300"
@@ -28,6 +32,22 @@ self_disable() {
     /system/bin/rm -f "$DISABLE_SYNCED" "$REENABLE_MARKER" 2>/dev/null
     echo "reason=$1" > "$DISABLE_MARKER" 2>/dev/null
     /system/bin/chmod 0644 "$DISABLE_MARKER" 2>/dev/null
+    /system/bin/sync
+}
+
+capture_crash_dmesg() {
+    [ -f "$CRASH_LOG" ] && /system/bin/mv -f "$CRASH_LOG" "$PREV_CRASH_LOG" 2>/dev/null
+    {
+        echo "=== gt7pro_scx[early-init] crash evidence ==="
+        echo "reason=$1"
+        echo "boot_id=${BOOT_ID:-unknown}"
+        echo "version=${MOD_VERSION:-unknown}"
+        echo "kernel=${CURRENT_REL:-unknown}"
+        echo "ko_sha256=${KO_SHA256:-unavailable}"
+        echo "--- dmesg (filtered, tail 80) ---"
+        /system/bin/dmesg 2>/dev/null | /system/bin/grep -E "$DMESG_FILTER" | /system/bin/tail -n 80
+    } > "$CRASH_LOG" 2>/dev/null
+    /system/bin/chmod 0644 "$CRASH_LOG" 2>/dev/null
     /system/bin/sync
 }
 
@@ -50,8 +70,16 @@ read_mod_build_id() {
 
 BOOT_ID="$(/system/bin/cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
 CURRENT_REL="$(/system/bin/uname -r 2>/dev/null)"
+MOD_VERSION=""
+if [ -f "$PROP_FILE" ]; then
+    MOD_VERSION="$(/system/bin/tr -d '\r' < "$PROP_FILE" 2>/dev/null | /system/bin/sed -n 's/^version=//p' | /system/bin/head -n 1)"
+fi
+KO_SHA256=""
+if [ -f "$KO_PATH" ]; then
+    KO_SHA256="$(/system/bin/sha256sum "$KO_PATH" 2>/dev/null | /system/bin/sed -n 's/[[:space:]].*$//p' | /system/bin/head -n 1)"
+fi
 
-log_msg "start boot_id=${BOOT_ID:-unknown} kernel=${CURRENT_REL:-unknown}"
+log_msg "start boot_id=${BOOT_ID:-unknown} version=${MOD_VERSION:-unknown} kernel=${CURRENT_REL:-unknown} ko_sha256=${KO_SHA256:-unavailable}"
 
 if [ -f "$DISABLE_MARKER" ]; then
     log_msg "RESULT=SKIPPED reason=disabled_marker_present"
@@ -92,18 +120,21 @@ log_msg "deps: sched_walt=${WALT_PRESENT}(${WALT_BUILD_ID:-na}) oplus_bsp_sched_
 
 if [ "$WALT_PRESENT" -ne 1 ] || [ "$SA_PRESENT" -ne 1 ]; then
     log_msg "RESULT=FAILED stage=dep_gate reason=missing_vendor_module walt=$WALT_PRESENT sa=$SA_PRESENT"
+    capture_crash_dmesg "missing_vendor_module"
     self_disable "missing_vendor_module"
     exit 0
 fi
 
 if [ "$WALT_BUILD_ID" != "$EXPECTED_WALT_BUILD_ID" ]; then
     log_msg "RESULT=FAILED stage=build_id_gate module=sched_walt expected=$EXPECTED_WALT_BUILD_ID actual=${WALT_BUILD_ID:-unavailable}"
+    capture_crash_dmesg "walt_build_id_mismatch:${WALT_BUILD_ID:-unavailable}"
     self_disable "walt_build_id_mismatch:${WALT_BUILD_ID:-unavailable}"
     exit 0
 fi
 
 if [ "$SA_BUILD_ID" != "$EXPECTED_SA_BUILD_ID" ]; then
     log_msg "RESULT=FAILED stage=build_id_gate module=oplus_bsp_sched_assist expected=$EXPECTED_SA_BUILD_ID actual=${SA_BUILD_ID:-unavailable}"
+    capture_crash_dmesg "sa_build_id_mismatch:${SA_BUILD_ID:-unavailable}"
     self_disable "sa_build_id_mismatch:${SA_BUILD_ID:-unavailable}"
     exit 0
 fi
@@ -112,8 +143,10 @@ fi
 # assume abnormal reboot / crash and self-disable to prevent bootloops.
 if [ -f "$LOAD_GUARD" ]; then
     /system/bin/cp -f "$LOAD_GUARD" "$STAGE_DIR/last_interrupted_guard" 2>/dev/null
+    /system/bin/chmod 0644 "$STAGE_DIR/last_interrupted_guard" 2>/dev/null
     /system/bin/rm -f "$LOAD_GUARD" 2>/dev/null
     log_msg "RESULT=SELF_DISABLED stage=boot_guard reason=previous_boot_interrupted"
+    capture_crash_dmesg "previous_boot_interrupted"
     self_disable "previous_boot_interrupted"
     exit 0
 fi
@@ -152,6 +185,7 @@ INSMOD_RC=$?
 if [ "$INSMOD_RC" -ne 0 ] || [ ! -d /sys/module/gt7pro_scx ]; then
     log_msg "RESULT=FAILED stage=insmod rc=$INSMOD_RC out=${INSMOD_OUT:-none}"
     /system/bin/rm -f "$LOAD_GUARD" 2>/dev/null
+    capture_crash_dmesg "insmod_failed_rc_${INSMOD_RC}"
     self_disable "insmod_failed_rc_${INSMOD_RC}"
     exit 0
 fi

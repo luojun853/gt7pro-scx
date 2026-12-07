@@ -83,6 +83,7 @@ set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/uninstall.sh" 0 0 0755
 set_perm "$MODPATH/gt7pro_scx.ko" 0 0 0644
+set_perm "$MODPATH/module.prop" 0 0 0644
 set_perm "$MODPATH/profile.conf" 0 0 0644
 set_perm "$MODPATH/initrc/gt7pro_scx.rc" 0 0 0644
 
@@ -93,8 +94,9 @@ rm -f "$STAGE_DIR/disabled" "$STAGE_DIR/disabled_synced" "$STAGE_DIR/reenable_pe
 cp -f "$MODPATH/gt7pro_scx.ko" "$STAGE_DIR/gt7pro_scx.ko" || abort "! Failed to stage gt7pro_scx.ko"
 cp -f "$MODPATH/early_load.sh" "$STAGE_DIR/early_load.sh" || abort "! Failed to stage early_load.sh"
 cp -f "$MODPATH/profile.conf" "$STAGE_DIR/profile.conf" || abort "! Failed to stage profile.conf"
+cp -f "$MODPATH/module.prop" "$STAGE_DIR/module.prop" || abort "! Failed to stage module.prop"
 chmod 0755 "$STAGE_DIR" "$STAGE_DIR/early_load.sh"
-chmod 0644 "$STAGE_DIR/gt7pro_scx.ko" "$STAGE_DIR/profile.conf"
+chmod 0644 "$STAGE_DIR/gt7pro_scx.ko" "$STAGE_DIR/profile.conf" "$STAGE_DIR/module.prop"
 
 # Refresh KernelSU preinit modules.rc (note: ksud also refreshes after install finishes)
 "$KSUD" initrc refresh >/dev/null 2>&1 || true

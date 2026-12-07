@@ -9,6 +9,9 @@ DISABLE_SYNCED="$STAGE_DIR/disabled_synced"
 REENABLE_MARKER="$STAGE_DIR/reenable_pending_boot_id"
 LOG_FILE="$MODDIR/service.log"
 PREV_LOG="$MODDIR/service.prev.log"
+CRASH_LOG="$MODDIR/crash-evidence.log"
+PREV_CRASH_LOG="$MODDIR/crash-evidence.prev.log"
+DMESG_FILTER='gt7pro_scx|hmbird|sched_walt|sched_assist|game_opt|scx'
 KSUD="/data/adb/ksu/bin/ksud"
 
 [ -f "$LOG_FILE" ] && mv -f "$LOG_FILE" "$PREV_LOG" 2>/dev/null
@@ -21,6 +24,8 @@ self_disable() {
     rm -f "$REENABLE_MARKER" 2>/dev/null
     echo "reason=$1" > "$DISABLE_MARKER" 2>/dev/null
     chmod 0644 "$DISABLE_MARKER" 2>/dev/null
+    cp -f "$DISABLE_MARKER" "$MODDIR/disabled" 2>/dev/null
+    chmod 0644 "$MODDIR/disabled" 2>/dev/null
     if touch "$MODDIR/disable" 2>/dev/null; then
         chmod 0644 "$MODDIR/disable" 2>/dev/null
         touch "$DISABLE_SYNCED" 2>/dev/null
@@ -29,6 +34,22 @@ self_disable() {
         rm -f "$DISABLE_SYNCED" 2>/dev/null
     fi
     [ -x "$KSUD" ] && "$KSUD" initrc refresh >/dev/null 2>&1
+    sync
+}
+
+capture_crash_dmesg() {
+    [ -f "$CRASH_LOG" ] && mv -f "$CRASH_LOG" "$PREV_CRASH_LOG" 2>/dev/null
+    {
+        echo "=== gt7pro_scx[service] crash evidence ==="
+        echo "reason=$1"
+        echo "moddir=$MODDIR"
+        echo "version=${MOD_VERSION:-unknown}"
+        echo "boot_id=${BOOT_ID:-unknown}"
+        echo "ko_sha256=${KO_SHA256:-unavailable}"
+        echo "--- dmesg (filtered, tail 80) ---"
+        dmesg 2>/dev/null | grep -E "$DMESG_FILTER" | tail -n 80
+    } > "$CRASH_LOG" 2>/dev/null
+    chmod 0644 "$CRASH_LOG" 2>/dev/null
     sync
 }
 
@@ -42,7 +63,17 @@ while [ "$BOOT_COMPLETED" != "1" ] && [ "$waited" -lt 180 ]; do
 done
 
 BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
-log_msg "verify start boot_id=${BOOT_ID:-unknown} boot_completed=${BOOT_COMPLETED:-empty} waited=${waited}s"
+MOD_VERSION=""
+if [ -f "$MODDIR/module.prop" ]; then
+    MOD_VERSION="$(tr -d '\r' < "$MODDIR/module.prop" 2>/dev/null | sed -n 's/^version=//p' | head -n 1)"
+fi
+KO_SHA256=""
+if [ -f "$STAGE_DIR/gt7pro_scx.ko" ]; then
+    KO_SHA256="$(sha256sum "$STAGE_DIR/gt7pro_scx.ko" 2>/dev/null | sed -n 's/[[:space:]].*$//p' | head -n 1)"
+elif [ -f "$MODDIR/gt7pro_scx.ko" ]; then
+    KO_SHA256="$(sha256sum "$MODDIR/gt7pro_scx.ko" 2>/dev/null | sed -n 's/[[:space:]].*$//p' | head -n 1)"
+fi
+log_msg "verify start moddir=$MODDIR version=${MOD_VERSION:-unknown} boot_id=${BOOT_ID:-unknown} boot_completed=${BOOT_COMPLETED:-empty} waited=${waited}s ko_sha256=${KO_SHA256:-unavailable}"
 
 # Copy early-init log for easy inspection
 [ -f "$STAGE_DIR/boot.log" ] && cp -f "$STAGE_DIR/boot.log" "$MODDIR/boot.log" 2>/dev/null
@@ -69,6 +100,7 @@ fi
 # Strictly verify boot transaction guard exists and belongs to current boot
 if [ ! -f "$LOAD_GUARD" ]; then
     log_msg "RESULT=FAILED stage=guard_check reason=guard_missing cur=${BOOT_ID:-unknown}"
+    capture_crash_dmesg "guard_missing"
     self_disable "guard_missing"
     exit 0
 fi
@@ -76,6 +108,7 @@ GUARD_BOOT_ID="$(sed -n 's/^boot_id=//p' "$LOAD_GUARD" 2>/dev/null | head -n 1)"
 if [ -z "$BOOT_ID" ] || [ -z "$GUARD_BOOT_ID" ] || [ "$GUARD_BOOT_ID" != "$BOOT_ID" ]; then
     log_msg "RESULT=FAILED stage=guard_check reason=guard_boot_id_mismatch guard=${GUARD_BOOT_ID:-empty} cur=${BOOT_ID:-unknown}"
     rm -f "$LOAD_GUARD" 2>/dev/null
+    capture_crash_dmesg "guard_boot_id_mismatch"
     self_disable "guard_boot_id_mismatch"
     exit 0
 fi
@@ -149,6 +182,7 @@ log_msg "params: dt_hits=${DT_HITS:-na} proc_cnt=${PROC_CNT:-na} st_init=${ST_IN
 if [ "$MOD_RESIDENT" -ne 1 ] || [ "$PROC_OK" -ne 1 ] || [ "$ES4G_OK" -ne 1 ] || [ "$SCX_GOV_OK" -ne 1 ] || [ "$PATCH_OK" -ne 1 ]; then
     log_msg "RESULT=FAILED stage=service_verify"
     rm -f "$LOAD_GUARD" 2>/dev/null
+    capture_crash_dmesg "service_verify_failed"
     self_disable "service_verify_failed"
     exit 0
 fi
