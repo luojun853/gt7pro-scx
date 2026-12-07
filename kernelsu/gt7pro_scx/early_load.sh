@@ -68,7 +68,18 @@ fi
 
 OBSERVE=0
 if [ -f "$CONF_FILE" ]; then
-    . "$CONF_FILE" 2>/dev/null
+    OBSERVE_RAW="$(/system/bin/tr -d '\r' < "$CONF_FILE" 2>/dev/null \
+        | /system/bin/sed -n 's/^[[:space:]]*OBSERVE=[[:space:]]*//p' \
+        | /system/bin/tail -n 1 \
+        | /system/bin/sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//')"
+    case "$OBSERVE_RAW" in
+        \"*\") OBSERVE_RAW="${OBSERVE_RAW#\"}"; OBSERVE_RAW="${OBSERVE_RAW%\"}" ;;
+        \'*\') OBSERVE_RAW="${OBSERVE_RAW#\'}"; OBSERVE_RAW="${OBSERVE_RAW%\'}" ;;
+    esac
+    case "$OBSERVE_RAW" in
+        0|1) OBSERVE="$OBSERVE_RAW" ;;
+        *)   OBSERVE=0 ;;
+    esac
 fi
 
 # Persist boot transaction guard BEFORE insmod

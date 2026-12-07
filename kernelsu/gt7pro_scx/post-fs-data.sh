@@ -15,6 +15,18 @@ KSUD="/data/adb/ksu/bin/ksud"
 [ -f "$STAGE_DIR/boot.prev.log" ] && cp -f "$STAGE_DIR/boot.prev.log" "$MODDIR/boot.prev.log" 2>/dev/null
 
 BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+REENABLE_BOOT=0
+
+read_conf_val() {
+    CONF_VAL="$(tr -d '\r' < "$1" 2>/dev/null \
+        | sed -n "s/^[[:space:]]*$2=[[:space:]]*//p" \
+        | tail -n 1 \
+        | sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//')"
+    case "$CONF_VAL" in
+        \"*\") CONF_VAL="${CONF_VAL#\"}"; CONF_VAL="${CONF_VAL%\"}" ;;
+        \'*\') CONF_VAL="${CONF_VAL#\'}"; CONF_VAL="${CONF_VAL%\'}" ;;
+    esac
+}
 
 # KernelSU only executes post-fs-data.sh when the module is enabled ($MODDIR/disable absent).
 # Split unsynced vs synced self-disable so user re-enable in KSU Manager is never re-disabled:
@@ -28,6 +40,7 @@ if [ -f "$DISABLE_MARKER" ]; then
         chmod 0644 "$REENABLE_MARKER" 2>/dev/null
         [ -x "$KSUD" ] && "$KSUD" initrc refresh >/dev/null 2>&1
         sync
+        REENABLE_BOOT=1
     else
         rm -f "$REENABLE_MARKER" 2>/dev/null
         if touch "$MODDIR/disable" 2>/dev/null; then
@@ -46,6 +59,8 @@ else
         STALE_BOOT_ID="$(head -n 1 "$REENABLE_MARKER" 2>/dev/null)"
         if [ -z "$BOOT_ID" ] || [ "$STALE_BOOT_ID" != "$BOOT_ID" ]; then
             rm -f "$REENABLE_MARKER" 2>/dev/null
+        else
+            REENABLE_BOOT=1
         fi
     fi
 fi
@@ -54,6 +69,26 @@ fi
 if [ -f "$MODDIR/profile.conf" ] && [ -d "$STAGE_DIR" ]; then
     cp -f "$MODDIR/profile.conf" "$STAGE_DIR/profile.conf" 2>/dev/null
     chmod 0644 "$STAGE_DIR/profile.conf" 2>/dev/null
+fi
+
+# Optional cloud-control prjname override before Zygote (off by default).
+# Only apply on active normal boots (not disabled, not re-enable pending reboot).
+if [ "$REENABLE_BOOT" = "0" ] && [ ! -f "$DISABLE_MARKER" ] && [ -f "$MODDIR/profile.conf" ]; then
+    SPOOF_PRJNAME=0
+    TARGET_PRJNAME="24851"
+    read_conf_val "$MODDIR/profile.conf" "SPOOF_PRJNAME"
+    case "$CONF_VAL" in
+        0|1) SPOOF_PRJNAME="$CONF_VAL" ;;
+        *)   SPOOF_PRJNAME=0 ;;
+    esac
+    read_conf_val "$MODDIR/profile.conf" "TARGET_PRJNAME"
+    case "$CONF_VAL" in
+        ""|*[!0-9A-Za-z._-]*) TARGET_PRJNAME="24851" ;;
+        *) TARGET_PRJNAME="$CONF_VAL" ;;
+    esac
+    if [ "$SPOOF_PRJNAME" = "1" ] && [ -x "$KSUD" ]; then
+        "$KSUD" resetprop ro.boot.prjname "$TARGET_PRJNAME" >/dev/null 2>&1
+    fi
 fi
 
 exit 0

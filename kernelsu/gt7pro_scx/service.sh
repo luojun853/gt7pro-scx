@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# service.sh: late boot verification, guard clearing, and optional prjname override.
+# service.sh: late boot verification and boot guard clearing.
 
 MODDIR="${0%/*}"
 STAGE_DIR="/metadata/watchdog/ksu/gt7pro_scx"
@@ -32,15 +32,17 @@ self_disable() {
     sync
 }
 
-# Bounded wait for sys.boot_completed=1 (max 60s)
+# Bounded wait for sys.boot_completed=1 (max 180s)
 waited=0
-while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ "$waited" -lt 60 ]; do
+BOOT_COMPLETED="$(getprop sys.boot_completed 2>/dev/null)"
+while [ "$BOOT_COMPLETED" != "1" ] && [ "$waited" -lt 180 ]; do
     sleep 1
     waited=$((waited + 1))
+    BOOT_COMPLETED="$(getprop sys.boot_completed 2>/dev/null)"
 done
 
 BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
-log_msg "verify start boot_id=${BOOT_ID:-unknown} waited=${waited}s"
+log_msg "verify start boot_id=${BOOT_ID:-unknown} boot_completed=${BOOT_COMPLETED:-empty} waited=${waited}s"
 
 # Copy early-init log for easy inspection
 [ -f "$STAGE_DIR/boot.log" ] && cp -f "$STAGE_DIR/boot.log" "$MODDIR/boot.log" 2>/dev/null
@@ -103,15 +105,6 @@ fi
 # All checks passed: clear boot transaction guard
 rm -f "$LOAD_GUARD" 2>/dev/null
 sync
-
-# Optional cloud-control prjname override (off by default)
-SPOOF_PRJNAME=0
-TARGET_PRJNAME="24851"
-[ -f "$MODDIR/profile.conf" ] && . "$MODDIR/profile.conf" 2>/dev/null
-if [ "$SPOOF_PRJNAME" = "1" ] && [ -x "$KSUD" ]; then
-    "$KSUD" resetprop ro.boot.prjname "$TARGET_PRJNAME" 2>/dev/null
-    log_msg "resetprop ro.boot.prjname=$TARGET_PRJNAME"
-fi
 
 log_msg "RESULT=ACTIVE"
 exit 0
