@@ -120,27 +120,27 @@ static inline bool addr_in_range(unsigned long addr, unsigned long start, unsign
 	return addr >= start && addr < end;
 }
 
-static __nocfi unsigned long lookup_sym(const char *name)
+static __nocfi __attribute__((noinline)) unsigned long lookup_sym(const char *name)
 {
 	return fn_kallsyms_lookup_name(name);
 }
 
-static __nocfi int iter_vmlinux_syms(ksym_iter_cb_t cb, void *data)
+static __nocfi __attribute__((noinline)) int iter_vmlinux_syms(ksym_iter_cb_t cb, void *data)
 {
 	return fn_kallsyms_each(cb, data);
 }
 
-static __nocfi int iter_mod_syms(const char *modname, ksym_iter_cb_t cb, void *data)
+static __nocfi __attribute__((noinline)) int iter_mod_syms(const char *modname, ksym_iter_cb_t cb, void *data)
 {
 	return fn_mod_ksym_each(modname, cb, data);
 }
 
-static __nocfi void call_shadow_tick_timer_init(shadow_tick_timer_init_fn fn)
+static __nocfi __attribute__((noinline)) void call_shadow_tick_timer_init(shadow_tick_timer_init_fn fn)
 {
 	fn();
 }
 
-static int resolve_kallsyms(void)
+static __attribute__((noinline)) int resolve_kallsyms(void)
 {
 	struct kprobe kp;
 	unsigned long lookup_addr, each_addr, mod_each_addr;
@@ -344,7 +344,7 @@ static bool we_created_procfs;
 static bool we_patched_vm_ver;
 static u32 orig_vm_hmbird_ver;
 
-static int resolve_and_validate_vmlinux(u32 *out_vm_ver)
+static __attribute__((noinline)) int resolve_and_validate_vmlinux(u32 *out_vm_ver)
 {
 	struct watchdog_sym_ctx wd_ctx;
 	unsigned long common_ops_addr;
@@ -499,7 +499,7 @@ static int resolve_and_validate_vmlinux(u32 *out_vm_ver)
 	return 0;
 }
 
-static int setup_vmlinux_control_plane(u32 vm_ver)
+static __attribute__((noinline)) int setup_vmlinux_control_plane(u32 vm_ver)
 {
 	struct proc_dir_entry *dirs[3] = { NULL, NULL, NULL };
 	u32 highres_ctrl = 0;
@@ -601,9 +601,9 @@ static bool is_valid_cpu_ops(u64 ptr, const u64 cpu_ops[32], u32 cpu_mask)
 }
 
 /* Phase A (read-only): Resolve and validate Stage-1 vendor_boot module targets */
-static int validate_vendor_boot_modules(void)
+static __attribute__((noinline)) int validate_vendor_boot_modules(void)
 {
-	u64 cpu_ops[32];
+	static u64 cpu_ops[32];
 	int cpu;
 	unsigned int i;
 
@@ -723,7 +723,7 @@ static int validate_vendor_boot_modules(void)
 }
 
 /* Phase B & C: Apply pre-validated vendor_boot module patches */
-static int apply_vendor_boot_patches(void)
+static __attribute__((noinline)) int apply_vendor_boot_patches(void)
 {
 	int cpu;
 	unsigned int i;
