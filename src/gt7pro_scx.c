@@ -710,11 +710,18 @@ void __exit cleanup_module(void)
 	/*
 	 * Note: WALT/SA pointers target permanent vmlinux/walt_rq structures (never
 	 * memory inside this LKM), so leaving them valid avoids any SMP NULL-deref
-	 * race on unload. Only remove procfs when SCX is inactive.
+	 * race on unload. Only remove procfs when SCX is inactive, and restore
+	 * vm_hmbird_ver_addr (while keeping shadow_tick_timer_init_flag intact) so
+	 * a subsequent insmod rebuilds /proc/hmbird_sched without re-running
+	 * shadow_tick_timer_init().
 	 */
 	if (we_created_procfs && scx_en == 0) {
 		remove_proc_subtree("hmbird_sched", NULL);
 		we_created_procfs = false;
+		if (we_patched_vm_ver && g_vctx.vm_hmbird_ver_addr) {
+			WRITE_ONCE(*(u32 *)g_vctx.vm_hmbird_ver_addr, orig_vm_hmbird_ver);
+			we_patched_vm_ver = false;
+		}
 	}
 
 	pr_info("cleanup_module unloaded (dt_hits=%u scx_enable=%u)\n",
