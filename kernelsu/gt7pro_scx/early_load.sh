@@ -6,6 +6,8 @@ STAGE_DIR="/metadata/watchdog/ksu/gt7pro_scx"
 KO_PATH="$STAGE_DIR/gt7pro_scx.ko"
 LOAD_GUARD="$STAGE_DIR/load_in_progress"
 DISABLE_MARKER="$STAGE_DIR/disabled"
+DISABLE_SYNCED="$STAGE_DIR/disabled_synced"
+REENABLE_MARKER="$STAGE_DIR/reenable_pending_boot_id"
 LOG_FILE="$STAGE_DIR/boot.log"
 PREV_LOG="$STAGE_DIR/boot.prev.log"
 CONF_FILE="$STAGE_DIR/profile.conf"
@@ -21,6 +23,7 @@ log_msg() {
 }
 
 self_disable() {
+    /system/bin/rm -f "$DISABLE_SYNCED" "$REENABLE_MARKER" 2>/dev/null
     echo "reason=$1" > "$DISABLE_MARKER" 2>/dev/null
     /system/bin/chmod 0644 "$DISABLE_MARKER" 2>/dev/null
     /system/bin/sync

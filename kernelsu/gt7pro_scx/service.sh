@@ -5,6 +5,8 @@ MODDIR="${0%/*}"
 STAGE_DIR="/metadata/watchdog/ksu/gt7pro_scx"
 LOAD_GUARD="$STAGE_DIR/load_in_progress"
 DISABLE_MARKER="$STAGE_DIR/disabled"
+DISABLE_SYNCED="$STAGE_DIR/disabled_synced"
+REENABLE_MARKER="$STAGE_DIR/reenable_pending_boot_id"
 LOG_FILE="$MODDIR/service.log"
 PREV_LOG="$MODDIR/service.prev.log"
 KSUD="/data/adb/ksu/bin/ksud"
@@ -16,10 +18,16 @@ log_msg() {
 }
 
 self_disable() {
+    rm -f "$REENABLE_MARKER" 2>/dev/null
     echo "reason=$1" > "$DISABLE_MARKER" 2>/dev/null
     chmod 0644 "$DISABLE_MARKER" 2>/dev/null
-    touch "$MODDIR/disable" 2>/dev/null
-    chmod 0644 "$MODDIR/disable" 2>/dev/null
+    if touch "$MODDIR/disable" 2>/dev/null; then
+        chmod 0644 "$MODDIR/disable" 2>/dev/null
+        touch "$DISABLE_SYNCED" 2>/dev/null
+        chmod 0644 "$DISABLE_SYNCED" 2>/dev/null
+    else
+        rm -f "$DISABLE_SYNCED" 2>/dev/null
+    fi
     [ -x "$KSUD" ] && "$KSUD" initrc refresh >/dev/null 2>&1
     sync
 }
@@ -40,6 +48,20 @@ log_msg "verify start boot_id=${BOOT_ID:-unknown} waited=${waited}s"
 if [ -f "$DISABLE_MARKER" ]; then
     log_msg "RESULT=DISABLED reason=$(cat "$DISABLE_MARKER" 2>/dev/null)"
     exit 0
+fi
+
+# If post-fs-data.sh cleared a prior self-disable on this boot (user re-enabled
+# in KernelSU Manager), early_load.sh skipped insmod at early-init before
+# post-fs-data ran. Skip verification on this boot so next reboot loads cleanly.
+if [ -f "$REENABLE_MARKER" ]; then
+    REENABLE_BOOT_ID="$(head -n 1 "$REENABLE_MARKER" 2>/dev/null)"
+    rm -f "$REENABLE_MARKER" 2>/dev/null
+    sync
+    if [ -n "$BOOT_ID" ] && [ "$REENABLE_BOOT_ID" = "$BOOT_ID" ]; then
+        log_msg "RESULT=REENABLED_PENDING_REBOOT"
+        exit 0
+    fi
+    log_msg "cleared stale reenable marker marker_boot_id=${REENABLE_BOOT_ID:-empty}"
 fi
 
 # Verify boot guard belongs to current boot

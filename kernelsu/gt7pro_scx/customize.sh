@@ -42,7 +42,7 @@ set_perm "$MODPATH/initrc/gt7pro_scx.rc" 0 0 0644
 # Stage early-init payload onto /metadata (available before /data is mounted)
 ui_print "- Staging early-init LKM payload into $STAGE_DIR"
 mkdir -p "$STAGE_DIR" || abort "! Failed to create $STAGE_DIR"
-rm -f "$STAGE_DIR/disabled" "$STAGE_DIR/load_in_progress" "$STAGE_DIR/last_interrupted_guard"
+rm -f "$STAGE_DIR/disabled" "$STAGE_DIR/disabled_synced" "$STAGE_DIR/reenable_pending_boot_id" "$STAGE_DIR/load_in_progress" "$STAGE_DIR/last_interrupted_guard"
 cp -f "$MODPATH/gt7pro_scx.ko" "$STAGE_DIR/gt7pro_scx.ko" || abort "! Failed to stage gt7pro_scx.ko"
 cp -f "$MODPATH/early_load.sh" "$STAGE_DIR/early_load.sh" || abort "! Failed to stage early_load.sh"
 cp -f "$MODPATH/profile.conf" "$STAGE_DIR/profile.conf" || abort "! Failed to stage profile.conf"
