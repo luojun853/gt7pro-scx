@@ -305,16 +305,26 @@ int mod_ksym_collect_cb(void *data, const char *name, unsigned long addr)
 	return 0;
 }
 
+struct vendor_patch_plan {
+	struct mod_collect_ctx walt_ctx;
+	struct mod_collect_ctx sa_ctx;
+	u64 canonical_ops;
+	u64 walt_ops_cur;
+	u64 sa_ops_cur;
+	u64 cpu_hrq[32];
+	u64 cpu_wrq[32];
+	u32 cpu_mask;
+};
+
 static struct vmlinux_sym_ctx g_vctx;
+static struct vendor_patch_plan g_vplan;
 static bool we_created_procfs;
-static bool we_inited_shadow_tick;
+static bool we_patched_vm_ver;
 static u32 orig_vm_hmbird_ver;
 
-static int setup_vmlinux_control_plane(void)
+static int resolve_and_validate_vmlinux(u32 *out_vm_ver)
 {
-	struct proc_dir_entry *dirs[3] = { NULL, NULL, NULL };
 	u32 vm_ver = 0, hml = 0;
-	u8 st_flag = 0;
 	size_t i;
 
 	for (i = 0; i < sizeof(g_vctx); i++)
@@ -353,13 +363,27 @@ static int setup_vmlinux_control_plane(void)
 	if (copy_from_kernel_nofault(&vm_ver, (const void *)g_vctx.vm_hmbird_ver_addr, sizeof(vm_ver)) != 0)
 		return -EFAULT;
 
+	if (vm_ver != HMBIRD_OGKI_VERSION &&
+	    vm_ver != HMBIRD_UNKNOW_VERSION &&
+	    vm_ver != HMBIRD_UNINIT) {
+		pr_err("unexpected vmlinux hmbird_version_type=%u\n", vm_ver);
+		return -EINVAL;
+	}
+
+	*out_vm_ver = vm_ver;
+	return 0;
+}
+
+static int setup_vmlinux_control_plane(u32 vm_ver)
+{
+	struct proc_dir_entry *dirs[3] = { NULL, NULL, NULL };
+	u8 st_flag = 0;
+	size_t i;
+	int err = -ENOMEM;
+
 	if (vm_ver == HMBIRD_OGKI_VERSION) {
 		pr_info("vmlinux already HMBIRD_OGKI_VERSION; skipping procfs/shadow_tick rebuild\n");
 		return 0;
-	}
-	if (vm_ver != HMBIRD_UNKNOW_VERSION && vm_ver != HMBIRD_UNINIT) {
-		pr_err("unexpected vmlinux hmbird_version_type=%u\n", vm_ver);
-		return -EINVAL;
 	}
 	orig_vm_hmbird_ver = vm_ver;
 
@@ -388,25 +412,28 @@ static int setup_vmlinux_control_plane(void)
 	}
 	we_created_procfs = true;
 
-	if (copy_from_kernel_nofault(&st_flag, (const void *)g_vctx.shadow_tick_flag_addr, sizeof(st_flag)) != 0)
+	if (copy_from_kernel_nofault(&st_flag, (const void *)g_vctx.shadow_tick_flag_addr, sizeof(st_flag)) != 0) {
+		err = -EFAULT;
 		goto err_proc;
+	}
 
 	if (st_flag == 0) {
 		call_shadow_tick_timer_init((shadow_tick_timer_init_fn)g_vctx.shadow_tick_init_fn);
 		smp_wmb();
 		WRITE_ONCE(*(u8 *)g_vctx.shadow_tick_flag_addr, 1);
-		we_inited_shadow_tick = true;
 		WRITE_ONCE(shadow_tick_inited, true);
 	}
 
 	smp_wmb();
 	WRITE_ONCE(*(u32 *)g_vctx.vm_hmbird_ver_addr, HMBIRD_OGKI_VERSION);
+	we_patched_vm_ver = true;
 	return 0;
 
 err_proc:
 	remove_proc_subtree("hmbird_sched", NULL);
 	WRITE_ONCE(proc_entries_created, 0);
-	return -ENOMEM;
+	we_created_procfs = false;
+	return err;
 }
 
 static bool is_valid_cpu_ops(u64 ptr, const u64 cpu_ops[32], u32 cpu_mask)
@@ -422,46 +449,37 @@ static bool is_valid_cpu_ops(u64 ptr, const u64 cpu_ops[32], u32 cpu_mask)
 	return false;
 }
 
-static int patch_vendor_boot_modules(void)
+/* Phase A (read-only): Resolve and validate Stage-1 vendor_boot module targets */
+static int validate_vendor_boot_modules(void)
 {
-	struct mod_collect_ctx walt_ctx, sa_ctx;
-	u64 canonical_ops = 0;
-	u64 walt_ops_cur = 0, sa_ops_cur = 0;
 	u64 cpu_ops[32];
-	u64 cpu_hrq[32];
-	u64 cpu_wrq[32];
-	u32 cpu_mask = 0;
 	int cpu;
 	unsigned int i;
 
-	for (size_t k = 0; k < sizeof(walt_ctx); k++)
-		((u8 *)&walt_ctx)[k] = 0;
-	for (size_t k = 0; k < sizeof(sa_ctx); k++)
-		((u8 *)&sa_ctx)[k] = 0;
-	for (cpu = 0; cpu < 32; cpu++) {
+	for (size_t k = 0; k < sizeof(g_vplan); k++)
+		((u8 *)&g_vplan)[k] = 0;
+	for (cpu = 0; cpu < 32; cpu++)
 		cpu_ops[cpu] = 0;
-		cpu_hrq[cpu] = 0;
-		cpu_wrq[cpu] = 0;
-	}
 
-	iter_mod_syms("sched_walt", mod_ksym_collect_cb, &walt_ctx);
-	iter_mod_syms("oplus_bsp_sched_assist", mod_ksym_collect_cb, &sa_ctx);
+	iter_mod_syms("sched_walt", mod_ksym_collect_cb, &g_vplan.walt_ctx);
+	iter_mod_syms("oplus_bsp_sched_assist", mod_ksym_collect_cb, &g_vplan.sa_ctx);
 
-	if (!walt_ctx.hmbird_ops_addr || !walt_ctx.walt_rq_addr || walt_ctx.hmbird_ver_cnt == 0) {
+	if (!g_vplan.walt_ctx.hmbird_ops_addr || !g_vplan.walt_ctx.walt_rq_addr ||
+	    g_vplan.walt_ctx.hmbird_ver_cnt == 0) {
 		pr_err("sched_walt symbols incomplete (ops=%px wrq=%px ver_cnt=%u)\n",
-		       (void *)walt_ctx.hmbird_ops_addr,
-		       (void *)walt_ctx.walt_rq_addr,
-		       walt_ctx.hmbird_ver_cnt);
+		       (void *)g_vplan.walt_ctx.hmbird_ops_addr,
+		       (void *)g_vplan.walt_ctx.walt_rq_addr,
+		       g_vplan.walt_ctx.hmbird_ver_cnt);
 		return -ENOENT;
 	}
-	if (!sa_ctx.sa_hmbird_ops_addr || sa_ctx.hmbird_ver_cnt == 0) {
+	if (!g_vplan.sa_ctx.sa_hmbird_ops_addr || g_vplan.sa_ctx.hmbird_ver_cnt == 0) {
 		pr_err("oplus_bsp_sched_assist symbols incomplete (sa_ops=%px ver_cnt=%u)\n",
-		       (void *)sa_ctx.sa_hmbird_ops_addr,
-		       sa_ctx.hmbird_ver_cnt);
+		       (void *)g_vplan.sa_ctx.sa_hmbird_ops_addr,
+		       g_vplan.sa_ctx.hmbird_ver_cnt);
 		return -ENOENT;
 	}
 
-	/* Phase A: Validate ALL original values BEFORE writing a single byte */
+	/* Validate ALL original values BEFORE registering probes or writing a single byte */
 	for (cpu = 0; cpu < 32; cpu++) {
 		unsigned long rq_addr, wrq_addr;
 		u64 ops_p = 0, hrq_p = 0, cur_sum_p = 0, cur_win_p = 0;
@@ -471,7 +489,7 @@ static int patch_vendor_boot_modules(void)
 			continue;
 
 		rq_addr  = g_vctx.runqueues_addr + __per_cpu_offset[cpu];
-		wrq_addr = walt_ctx.walt_rq_addr + __per_cpu_offset[cpu];
+		wrq_addr = g_vplan.walt_ctx.walt_rq_addr + __per_cpu_offset[cpu];
 
 		if (copy_from_kernel_nofault(&ops_p, (const void *)(rq_addr + RQ_OFF_HMBIRD_OPS), sizeof(ops_p)) != 0 ||
 		    copy_from_kernel_nofault(&hrq_p, (const void *)(rq_addr + RQ_OFF_HMBIRD_RQ), sizeof(hrq_p)) != 0 ||
@@ -480,8 +498,8 @@ static int patch_vendor_boot_modules(void)
 			       cpu, (void *)ops_p, (void *)hrq_p);
 			return -EINVAL;
 		}
-		if (!canonical_ops)
-			canonical_ops = ops_p;
+		if (!g_vplan.canonical_ops)
+			g_vplan.canonical_ops = ops_p;
 
 		if (copy_from_kernel_nofault(&cur_sum_p, (const void *)(hrq_p + HRQ_OFF_PREV_RUNNABLE_SUM_FIXED), sizeof(cur_sum_p)) != 0 ||
 		    copy_from_kernel_nofault(&cur_win_p, (const void *)(hrq_p + HRQ_OFF_PREV_WINDOW_SIZE), sizeof(cur_win_p)) != 0 ||
@@ -502,39 +520,39 @@ static int patch_vendor_boot_modules(void)
 		}
 
 		cpu_ops[cpu] = ops_p;
-		cpu_hrq[cpu] = hrq_p;
-		cpu_wrq[cpu] = wrq_addr;
-		cpu_mask |= (1U << cpu);
+		g_vplan.cpu_hrq[cpu] = hrq_p;
+		g_vplan.cpu_wrq[cpu] = wrq_addr;
+		g_vplan.cpu_mask |= (1U << cpu);
 	}
 
-	if (!canonical_ops || cpu_mask == 0)
+	if (!g_vplan.canonical_ops || g_vplan.cpu_mask == 0)
 		return -EINVAL;
 
-	if (copy_from_kernel_nofault(&walt_ops_cur, (const void *)walt_ctx.hmbird_ops_addr, sizeof(walt_ops_cur)) != 0 ||
-	    copy_from_kernel_nofault(&sa_ops_cur, (const void *)sa_ctx.sa_hmbird_ops_addr, sizeof(sa_ops_cur)) != 0)
+	if (copy_from_kernel_nofault(&g_vplan.walt_ops_cur, (const void *)g_vplan.walt_ctx.hmbird_ops_addr, sizeof(g_vplan.walt_ops_cur)) != 0 ||
+	    copy_from_kernel_nofault(&g_vplan.sa_ops_cur, (const void *)g_vplan.sa_ctx.sa_hmbird_ops_addr, sizeof(g_vplan.sa_ops_cur)) != 0)
 		return -EFAULT;
 
-	if (walt_ops_cur != 0 && !is_valid_cpu_ops(walt_ops_cur, cpu_ops, cpu_mask)) {
-		pr_err("unexpected sched_walt:hmbird_ops=%px\n", (void *)walt_ops_cur);
+	if (g_vplan.walt_ops_cur != 0 && !is_valid_cpu_ops(g_vplan.walt_ops_cur, cpu_ops, g_vplan.cpu_mask)) {
+		pr_err("unexpected sched_walt:hmbird_ops=%px\n", (void *)g_vplan.walt_ops_cur);
 		return -EINVAL;
 	}
-	if (sa_ops_cur != 0 && !is_valid_cpu_ops(sa_ops_cur, cpu_ops, cpu_mask)) {
-		pr_err("unexpected sched_assist:sa_hmbird_ops=%px\n", (void *)sa_ops_cur);
+	if (g_vplan.sa_ops_cur != 0 && !is_valid_cpu_ops(g_vplan.sa_ops_cur, cpu_ops, g_vplan.cpu_mask)) {
+		pr_err("unexpected sched_assist:sa_hmbird_ops=%px\n", (void *)g_vplan.sa_ops_cur);
 		return -EINVAL;
 	}
 
-	for (i = 0; i < walt_ctx.hmbird_ver_cnt; i++) {
+	for (i = 0; i < g_vplan.walt_ctx.hmbird_ver_cnt; i++) {
 		u32 v = 0;
-		if (copy_from_kernel_nofault(&v, (const void *)walt_ctx.hmbird_ver_addrs[i], sizeof(v)) != 0)
+		if (copy_from_kernel_nofault(&v, (const void *)g_vplan.walt_ctx.hmbird_ver_addrs[i], sizeof(v)) != 0)
 			return -EFAULT;
 		if (v != HMBIRD_UNINIT && v != HMBIRD_UNKNOW_VERSION && v != HMBIRD_OGKI_VERSION) {
 			pr_err("unexpected sched_walt hmbird_version_type[%u]=%u\n", i, v);
 			return -EINVAL;
 		}
 	}
-	for (i = 0; i < sa_ctx.hmbird_ver_cnt; i++) {
+	for (i = 0; i < g_vplan.sa_ctx.hmbird_ver_cnt; i++) {
 		u32 v = 0;
-		if (copy_from_kernel_nofault(&v, (const void *)sa_ctx.hmbird_ver_addrs[i], sizeof(v)) != 0)
+		if (copy_from_kernel_nofault(&v, (const void *)g_vplan.sa_ctx.hmbird_ver_addrs[i], sizeof(v)) != 0)
 			return -EFAULT;
 		if (v != HMBIRD_UNINIT && v != HMBIRD_UNKNOW_VERSION && v != HMBIRD_OGKI_VERSION) {
 			pr_err("unexpected sched_assist hmbird_version_type[%u]=%u\n", i, v);
@@ -542,22 +560,36 @@ static int patch_vendor_boot_modules(void)
 		}
 	}
 
+	return 0;
+}
+
+/* Phase B & C: Apply pre-validated vendor_boot module patches */
+static int apply_vendor_boot_patches(void)
+{
+	int cpu;
+	unsigned int i;
+
+	if (!g_vplan.canonical_ops || g_vplan.cpu_mask == 0)
+		return -EINVAL;
+
 	/* Phase B: Populate all pointers FIRST */
-	if (walt_ops_cur == 0) {
-		WRITE_ONCE(*(u64 *)walt_ctx.hmbird_ops_addr, canonical_ops);
+	if (g_vplan.walt_ops_cur == 0 &&
+	    READ_ONCE(*(u64 *)g_vplan.walt_ctx.hmbird_ops_addr) == 0) {
+		WRITE_ONCE(*(u64 *)g_vplan.walt_ctx.hmbird_ops_addr, g_vplan.canonical_ops);
 		WRITE_ONCE(walt_ops_patched, true);
 	}
-	if (sa_ops_cur == 0) {
-		WRITE_ONCE(*(u64 *)sa_ctx.sa_hmbird_ops_addr, canonical_ops);
+	if (g_vplan.sa_ops_cur == 0 &&
+	    READ_ONCE(*(u64 *)g_vplan.sa_ctx.sa_hmbird_ops_addr) == 0) {
+		WRITE_ONCE(*(u64 *)g_vplan.sa_ctx.sa_hmbird_ops_addr, g_vplan.canonical_ops);
 		WRITE_ONCE(sa_ops_patched, true);
 	}
 	for (cpu = 0; cpu < 32; cpu++) {
-		if (!(cpu_mask & (1U << cpu)))
+		if (!(g_vplan.cpu_mask & (1U << cpu)))
 			continue;
-		u64 target_sum = cpu_wrq[cpu] + WRQ_OFF_PREV_RUNNABLE_SUM_FIXED;
-		u64 target_win = cpu_wrq[cpu] + WRQ_OFF_PREV_WINDOW_SIZE;
-		u64 *p_sum = (u64 *)(cpu_hrq[cpu] + HRQ_OFF_PREV_RUNNABLE_SUM_FIXED);
-		u64 *p_win = (u64 *)(cpu_hrq[cpu] + HRQ_OFF_PREV_WINDOW_SIZE);
+		u64 target_sum = g_vplan.cpu_wrq[cpu] + WRQ_OFF_PREV_RUNNABLE_SUM_FIXED;
+		u64 target_win = g_vplan.cpu_wrq[cpu] + WRQ_OFF_PREV_WINDOW_SIZE;
+		u64 *p_sum = (u64 *)(g_vplan.cpu_hrq[cpu] + HRQ_OFF_PREV_RUNNABLE_SUM_FIXED);
+		u64 *p_win = (u64 *)(g_vplan.cpu_hrq[cpu] + HRQ_OFF_PREV_WINDOW_SIZE);
 
 		if (READ_ONCE(*p_sum) == 0 || READ_ONCE(*p_win) == 0) {
 			WRITE_ONCE(*p_sum, target_sum);
@@ -569,15 +601,15 @@ static int patch_vendor_boot_modules(void)
 	/* Phase C: Full store barrier BEFORE publishing HMBIRD_OGKI_VERSION */
 	smp_wmb();
 
-	for (i = 0; i < walt_ctx.hmbird_ver_cnt; i++) {
-		u32 *vp = (u32 *)walt_ctx.hmbird_ver_addrs[i];
+	for (i = 0; i < g_vplan.walt_ctx.hmbird_ver_cnt; i++) {
+		u32 *vp = (u32 *)g_vplan.walt_ctx.hmbird_ver_addrs[i];
 		if (READ_ONCE(*vp) != HMBIRD_OGKI_VERSION) {
 			WRITE_ONCE(*vp, HMBIRD_OGKI_VERSION);
 			WRITE_ONCE(walt_ver_patched, READ_ONCE(walt_ver_patched) + 1);
 		}
 	}
-	for (i = 0; i < sa_ctx.hmbird_ver_cnt; i++) {
-		u32 *vp = (u32 *)sa_ctx.hmbird_ver_addrs[i];
+	for (i = 0; i < g_vplan.sa_ctx.hmbird_ver_cnt; i++) {
+		u32 *vp = (u32 *)g_vplan.sa_ctx.hmbird_ver_addrs[i];
 		if (READ_ONCE(*vp) != HMBIRD_OGKI_VERSION) {
 			WRITE_ONCE(*vp, HMBIRD_OGKI_VERSION);
 			WRITE_ONCE(sa_ver_patched, READ_ONCE(sa_ver_patched) + 1);
@@ -594,6 +626,7 @@ static int patch_vendor_boot_modules(void)
 
 int __init init_module(void)
 {
+	u32 vm_ver = 0;
 	int ret;
 
 	pr_info("init_module start (enabled=%d observe=%d)\n",
@@ -603,6 +636,18 @@ int __init init_module(void)
 	if (ret)
 		return ret;
 
+	/*
+	 * Run all read-only resolution and validation (vmlinux + vendor_boot
+	 * Phase A) BEFORE registering the kretprobe or mutating any kernel state.
+	 */
+	ret = resolve_and_validate_vmlinux(&vm_ver);
+	if (ret < 0)
+		return ret;
+
+	ret = validate_vendor_boot_modules();
+	if (ret < 0)
+		return ret;
+
 	ret = register_kretprobe(&of_find_krp);
 	if (ret < 0) {
 		pr_err("register_kretprobe(of_find_node_opts_by_path) failed: %d\n", ret);
@@ -610,13 +655,13 @@ int __init init_module(void)
 	}
 	of_krp_registered = true;
 
-	ret = setup_vmlinux_control_plane();
+	ret = setup_vmlinux_control_plane(vm_ver);
 	if (ret < 0)
-		goto err_unreg;
+		goto err_rollback;
 
-	ret = patch_vendor_boot_modules();
+	ret = apply_vendor_boot_patches();
 	if (ret < 0)
-		goto err_proc;
+		goto err_rollback;
 
 	pr_info("HMBIRD_OGKI runtime enablement complete (proc=%u st=%d hrq=%u walt_ver=%u sa_ver=%u)\n",
 		READ_ONCE(proc_entries_created),
@@ -626,19 +671,27 @@ int __init init_module(void)
 		READ_ONCE(sa_ver_patched));
 	return 0;
 
-err_proc:
+err_rollback:
+	/* Always unregister kretprobe FIRST before restoring procfs or vmlinux state */
+	if (of_krp_registered) {
+		unregister_kretprobe(&of_find_krp);
+		of_krp_registered = false;
+	}
 	if (we_created_procfs) {
 		remove_proc_subtree("hmbird_sched", NULL);
+		WRITE_ONCE(proc_entries_created, 0);
 		we_created_procfs = false;
 	}
-	if (we_inited_shadow_tick) {
-		WRITE_ONCE(*(u8 *)g_vctx.shadow_tick_flag_addr, 0);
+	/*
+	 * Independently restore vm_hmbird_ver_addr whenever we modified it,
+	 * but NEVER zero shadow_tick_timer_init_flag: per_cpu(stt) is permanent
+	 * and concurrent nohz idle hrtimer_cancel() makes re-running
+	 * shadow_tick_timer_init() unsafe.
+	 */
+	if (we_patched_vm_ver && g_vctx.vm_hmbird_ver_addr) {
 		WRITE_ONCE(*(u32 *)g_vctx.vm_hmbird_ver_addr, orig_vm_hmbird_ver);
-		we_inited_shadow_tick = false;
+		we_patched_vm_ver = false;
 	}
-err_unreg:
-	unregister_kretprobe(&of_find_krp);
-	of_krp_registered = false;
 	return ret;
 }
 
