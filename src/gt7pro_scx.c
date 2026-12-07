@@ -16,6 +16,7 @@
 #define TARGET_DT_PATH     "/soc/oplus,hmbird/version_type"
 #define TARGET_DT_PATH_LEN 30
 #define HMBIRD_PROC_PERM   0666
+#define ARM64_INSN_PACIASP 0xd503233fU
 
 static bool enabled = true;
 static bool observe;
@@ -112,6 +113,15 @@ static bool of_krp_registered;
 static kallsyms_lookup_name_fn fn_kallsyms_lookup_name;
 static kallsyms_on_each_symbol_fn fn_kallsyms_each;
 static module_kallsyms_on_each_symbol_fn fn_mod_ksym_each;
+static unsigned long kseg_text;
+static unsigned long kseg_etext;
+static unsigned long kseg_sdata;
+static unsigned long kseg_end;
+
+static inline bool addr_in_range(unsigned long addr, unsigned long start, unsigned long end)
+{
+	return addr >= start && addr < end;
+}
 
 static __nocfi unsigned long lookup_sym(const char *name)
 {
@@ -136,6 +146,7 @@ static __nocfi void call_shadow_tick_timer_init(shadow_tick_timer_init_fn fn)
 static int resolve_kallsyms(void)
 {
 	struct kprobe kp;
+	unsigned long lookup_addr, each_addr, mod_each_addr;
 	int ret;
 
 	for (size_t i = 0; i < sizeof(kp); i++)
@@ -148,18 +159,43 @@ static int resolve_kallsyms(void)
 		return ret;
 	}
 	fn_kallsyms_lookup_name = (kallsyms_lookup_name_fn)kp.addr;
+	lookup_addr = (unsigned long)kp.addr;
 	unregister_kprobe(&kp);
 
 	if (!fn_kallsyms_lookup_name)
 		return -ENOENT;
 
-	fn_kallsyms_each = (kallsyms_on_each_symbol_fn)
-		lookup_sym("kallsyms_on_each_symbol");
-	fn_mod_ksym_each = (module_kallsyms_on_each_symbol_fn)
-		lookup_sym("module_kallsyms_on_each_symbol");
-	if (!fn_kallsyms_each || !fn_mod_ksym_each)
+	kseg_text  = lookup_sym("_text");
+	kseg_etext = lookup_sym("_etext");
+	kseg_sdata = lookup_sym("_sdata");
+	kseg_end   = lookup_sym("_end");
+	if (!kseg_text || !kseg_etext || !kseg_sdata || !kseg_end ||
+	    !(kseg_text < kseg_etext && kseg_etext <= kseg_sdata && kseg_sdata < kseg_end)) {
+		pr_err("invalid vmlinux segment bounds (_text=%px _etext=%px _sdata=%px _end=%px)\n",
+		       (void *)kseg_text, (void *)kseg_etext,
+		       (void *)kseg_sdata, (void *)kseg_end);
+		return -ENOENT;
+	}
+
+	if (!addr_in_range(lookup_addr, kseg_text, kseg_etext)) {
+		pr_err("kallsyms_lookup_name=%px outside [_text, _etext)\n", (void *)lookup_addr);
+		return -EINVAL;
+	}
+
+	each_addr = lookup_sym("kallsyms_on_each_symbol");
+	mod_each_addr = lookup_sym("module_kallsyms_on_each_symbol");
+	if (!each_addr || !mod_each_addr)
 		return -ENOENT;
 
+	if (!addr_in_range(each_addr, kseg_text, kseg_etext) ||
+	    !addr_in_range(mod_each_addr, kseg_text, kseg_etext)) {
+		pr_err("kallsyms iterators outside [_text, _etext) (each=%px mod_each=%px)\n",
+		       (void *)each_addr, (void *)mod_each_addr);
+		return -EINVAL;
+	}
+
+	fn_kallsyms_each = (kallsyms_on_each_symbol_fn)each_addr;
+	fn_mod_ksym_each = (module_kallsyms_on_each_symbol_fn)mod_each_addr;
 	return 0;
 }
 
@@ -220,7 +256,9 @@ static const struct hmbird_proc_spec proc_specs[] = {
 };
 
 struct vmlinux_sym_ctx {
+	unsigned long text;
 	unsigned long etext;
+	unsigned long sdata;
 	unsigned long kend;
 	unsigned long ops_addrs[ARRAY_SIZE(proc_specs)];
 	unsigned long data_addrs[ARRAY_SIZE(proc_specs)];
@@ -241,28 +279,36 @@ int vmlinux_ksym_collect_cb(void *data, const char *name, unsigned long addr)
 	if (!name || !addr)
 		return 0;
 
-	if (addr < ctx->etext) {
+	if (addr_in_range(addr, ctx->text, ctx->etext)) {
 		if (!ctx->shadow_tick_init_fn && strcmp(name, "shadow_tick_timer_init") == 0)
 			ctx->shadow_tick_init_fn = addr;
 		return 0;
 	}
 
-	if (addr >= ctx->kend)
+	if (!addr_in_range(addr, ctx->etext, ctx->kend))
 		return 0;
 
-	if (!ctx->shadow_tick_flag_addr && strcmp(name, "shadow_tick_timer_init_flag") == 0)
-		ctx->shadow_tick_flag_addr = addr;
-	else if (!ctx->vm_hmbird_ver_addr && strcmp(name, "hmbird_version_type") == 0)
-		ctx->vm_hmbird_ver_addr = addr;
-	else if (!ctx->runqueues_addr && strcmp(name, "runqueues") == 0)
+	/* Writable vmlinux globals must reside strictly within [_sdata, _end) */
+	if (addr_in_range(addr, ctx->sdata, ctx->kend)) {
+		if (!ctx->shadow_tick_flag_addr && strcmp(name, "shadow_tick_timer_init_flag") == 0)
+			ctx->shadow_tick_flag_addr = addr;
+		else if (!ctx->vm_hmbird_ver_addr && strcmp(name, "hmbird_version_type") == 0)
+			ctx->vm_hmbird_ver_addr = addr;
+		else if (!ctx->hmbird_module_loaded_addr && strcmp(name, "hmbird_module_loaded") == 0)
+			ctx->hmbird_module_loaded_addr = addr;
+	}
+
+	/* Per-CPU runqueues lives in .data..percpu ([_etext, _end)) */
+	if (!ctx->runqueues_addr && strcmp(name, "runqueues") == 0)
 		ctx->runqueues_addr = addr;
-	else if (!ctx->hmbird_module_loaded_addr && strcmp(name, "hmbird_module_loaded") == 0)
-		ctx->hmbird_module_loaded_addr = addr;
 
 	for (i = 0; i < ARRAY_SIZE(proc_specs); i++) {
+		/* *_proc_ops structs reside in .rodata ([_etext, _sdata)) */
 		if (!ctx->ops_addrs[i] && strcmp(name, proc_specs[i].ops_sym) == 0)
 			ctx->ops_addrs[i] = addr;
-		if (proc_specs[i].data_sym && !ctx->data_addrs[i] &&
+		/* Mutable procfs backing variables reside in [_sdata, _end) */
+		if (addr_in_range(addr, ctx->sdata, ctx->kend) &&
+		    proc_specs[i].data_sym && !ctx->data_addrs[i] &&
 		    strcmp(name, proc_specs[i].data_sym) == 0) {
 			ctx->data_addrs[i] = addr;
 			if (strcmp(proc_specs[i].data_sym, "scx_enable") == 0)
@@ -323,16 +369,19 @@ static u32 orig_vm_hmbird_ver;
 
 static int resolve_and_validate_vmlinux(u32 *out_vm_ver)
 {
-	u32 vm_ver = 0, hml = 0;
+	u32 vm_ver = 0, hml = 0, st_insn = 0;
 	size_t i;
 
 	for (i = 0; i < sizeof(g_vctx); i++)
 		((u8 *)&g_vctx)[i] = 0;
 
-	g_vctx.etext = lookup_sym("_etext");
-	g_vctx.kend  = lookup_sym("_end");
-	if (!g_vctx.etext || !g_vctx.kend || g_vctx.etext >= g_vctx.kend) {
-		pr_err("failed to resolve _etext/_end\n");
+	g_vctx.text  = kseg_text;
+	g_vctx.etext = kseg_etext;
+	g_vctx.sdata = kseg_sdata;
+	g_vctx.kend  = kseg_end;
+	if (!g_vctx.text || !g_vctx.etext || !g_vctx.sdata || !g_vctx.kend ||
+	    !(g_vctx.text < g_vctx.etext && g_vctx.etext <= g_vctx.sdata && g_vctx.sdata < g_vctx.kend)) {
+		pr_err("invalid vmlinux segment bounds\n");
 		return -ENOENT;
 	}
 
@@ -344,6 +393,33 @@ static int resolve_and_validate_vmlinux(u32 *out_vm_ver)
 	    !g_vctx.runqueues_addr || !g_vctx.hmbird_module_loaded_addr) {
 		pr_err("missing core vmlinux symbols\n");
 		return -ENOENT;
+	}
+
+	if (!addr_in_range(g_vctx.shadow_tick_init_fn, g_vctx.text, g_vctx.etext)) {
+		pr_err("shadow_tick_timer_init=%px outside [_text, _etext)\n",
+		       (void *)g_vctx.shadow_tick_init_fn);
+		return -EINVAL;
+	}
+	if (!addr_in_range(g_vctx.shadow_tick_flag_addr, g_vctx.sdata, g_vctx.kend) ||
+	    !addr_in_range(g_vctx.vm_hmbird_ver_addr, g_vctx.sdata, g_vctx.kend)) {
+		pr_err("vmlinux write target outside [_sdata, _end) (st_flag=%px vm_ver=%px)\n",
+		       (void *)g_vctx.shadow_tick_flag_addr,
+		       (void *)g_vctx.vm_hmbird_ver_addr);
+		return -EINVAL;
+	}
+
+	if (copy_from_kernel_nofault(&st_insn, (const void *)g_vctx.shadow_tick_init_fn,
+				     sizeof(st_insn)) != 0) {
+		pr_err("fault reading shadow_tick_timer_init=%px prologue\n",
+		       (void *)g_vctx.shadow_tick_init_fn);
+		return -EFAULT;
+	}
+	pr_info("shadow_tick_timer_init=%px insn=0x%08x\n",
+		(void *)g_vctx.shadow_tick_init_fn, st_insn);
+	if (st_insn != ARM64_INSN_PACIASP) {
+		pr_err("unexpected shadow_tick_timer_init=%px insn=0x%08x (expected 0x%08x)\n",
+		       (void *)g_vctx.shadow_tick_init_fn, st_insn, ARM64_INSN_PACIASP);
+		return -EINVAL;
 	}
 
 	if (copy_from_kernel_nofault(&hml, (const void *)g_vctx.hmbird_module_loaded_addr, sizeof(hml)) != 0 ||
@@ -408,6 +484,16 @@ static int setup_vmlinux_control_plane(u32 vm_ver)
 		return -EFAULT;
 
 	if (st_flag == 0) {
+		u32 st_insn = 0;
+
+		if (!addr_in_range(g_vctx.shadow_tick_init_fn, g_vctx.text, g_vctx.etext) ||
+		    copy_from_kernel_nofault(&st_insn, (const void *)g_vctx.shadow_tick_init_fn,
+					     sizeof(st_insn)) != 0 ||
+		    st_insn != ARM64_INSN_PACIASP) {
+			pr_err("refusing direct call to shadow_tick_timer_init=%px insn=0x%08x\n",
+			       (void *)g_vctx.shadow_tick_init_fn, st_insn);
+			return -EINVAL;
+		}
 		call_shadow_tick_timer_init((shadow_tick_timer_init_fn)g_vctx.shadow_tick_init_fn);
 		smp_wmb();
 		WRITE_ONCE(*(u8 *)g_vctx.shadow_tick_flag_addr, 1);
