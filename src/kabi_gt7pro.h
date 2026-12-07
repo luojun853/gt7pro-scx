@@ -48,6 +48,9 @@ static inline void smp_mb(void)
 	__asm__ __volatile__("dmb ish" ::: "memory");
 }
 
+/* RCU grace-period synchronization (EXPORT_SYMBOL_GPL in vmlinux) */
+extern void synchronize_rcu(void);
+
 /* printk log levels */
 #define KERN_SOH "\001"
 #define KERN_ERR KERN_SOH "3"

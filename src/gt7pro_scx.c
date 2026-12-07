@@ -621,8 +621,13 @@ static int apply_vendor_boot_patches(void)
 		}
 	}
 
-	/* Phase C: Full store barrier BEFORE publishing HMBIRD_OGKI_VERSION */
+	/*
+	 * Phase C: Enforce a full RCU grace period (asymmetric memory barrier
+	 * across all online CPUs) BEFORE publishing HMBIRD_OGKI_VERSION, since
+	 * stock sched_walt / oplus_bsp_sched_assist readers lack smp_rmb().
+	 */
 	smp_wmb();
+	synchronize_rcu();
 
 	for (i = 0; i < g_vplan.walt_ctx.hmbird_ver_cnt; i++) {
 		u32 *vp = (u32 *)g_vplan.walt_ctx.hmbird_ver_addrs[i];
@@ -721,6 +726,15 @@ err_rollback:
 void __exit cleanup_module(void)
 {
 	u32 scx_en = 0;
+
+	/*
+	 * Controlled-debugging unload only: delayed callers (e.g. syna_dev_isr,
+	 * rt_info_show) invoke of_find_node_opts_by_path after boot, and under
+	 * CONFIG_PREEMPT=y a preempted reader holding &virtual_hmbird_node is
+	 * not awaited by unregister_kretprobe(). Production deployments keep
+	 * this LKM resident until reboot; rmmod is for controlled debug only.
+	 */
+	pr_warn("cleanup_module: rmmod is for controlled debugging only; keep resident in production\n");
 
 	if (of_krp_registered) {
 		unregister_kretprobe(&of_find_krp);
