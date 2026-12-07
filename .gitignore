@@ -1,0 +1,31 @@
+# Local toolchain and build/verification tools
+/.toolchain/
+/scripts/
+
+# Tool-extracted device baselines, reference kernel sources, and generated ABI/CRC files
+/baseline/
+/abi/
+/crc/
+/ref_src/
+
+# Build and packaging outputs
+/out/
+*.ko
+*.o
+*.mod
+*.mod.c
+*.order
+*.symvers
+*.zip
+
+# Local analysis and review reports
+/feasibility_report.md
+/code_review.md
+
+# Runtime logs, Python cache, and editor temporary files
+*.log
+__pycache__/
+*.py[cod]
+*.swp
+*~
+.DS_Store

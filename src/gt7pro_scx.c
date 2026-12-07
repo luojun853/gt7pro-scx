@@ -1,0 +1,653 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * gt7pro_scx - Realme GT7 Pro (RMX5010, 6.6.118) HMBIRD_OGKI / SCX enabler LKM
+ * Iteration 4: Complete Scheme-A kernel-side enabler:
+ *   1. kretprobe on of_find_node_opts_by_path -> virtual HMBIRD_OGKI DT node
+ *      (for Stage-3 vendor_dlkm modules: oplus_bsp_game_opt, oplus_bsp_sched_ext,
+ *       msm_drm, oplus_bsp_synaptics_tcm2).
+ *   2. Reconstruct /proc/hmbird_sched (all 38 entries verified against 6.6.118 Image)
+ *      and run shadow_tick_timer_init() + shadow_tick_timer_init_flag = 1.
+ *   3. Patch Stage-1 vendor_boot modules (sched_walt & oplus_bsp_sched_assist):
+ *      verify originals -> populate hmbird_ops, sa_hmbird_ops, per-CPU hrq pointers
+ *      -> smp_wmb() -> flip all hmbird_version_type caches to HMBIRD_OGKI_VERSION (2).
+ */
+#include "kabi_gt7pro.h"
+
+#define TARGET_DT_PATH     "/soc/oplus,hmbird/version_type"
+#define TARGET_DT_PATH_LEN 30
+#define HMBIRD_PROC_PERM   0666
+
+static bool enabled = true;
+static bool observe;
+static unsigned int dt_hits;
+static unsigned int proc_entries_created;
+static bool shadow_tick_inited;
+static bool walt_ops_patched;
+static bool sa_ops_patched;
+static unsigned int hrq_cpus_patched;
+static unsigned int walt_ver_patched;
+static unsigned int sa_ver_patched;
+
+DEFINE_MODULE_PARAM(enabled, param_ops_bool, 0600);
+DEFINE_MODULE_PARAM(observe, param_ops_bool, 0600);
+DEFINE_MODULE_PARAM(dt_hits, param_ops_uint, 0444);
+DEFINE_MODULE_PARAM(proc_entries_created, param_ops_uint, 0444);
+DEFINE_MODULE_PARAM(shadow_tick_inited, param_ops_bool, 0444);
+DEFINE_MODULE_PARAM(walt_ops_patched, param_ops_bool, 0444);
+DEFINE_MODULE_PARAM(sa_ops_patched, param_ops_bool, 0444);
+DEFINE_MODULE_PARAM(hrq_cpus_patched, param_ops_uint, 0444);
+DEFINE_MODULE_PARAM(walt_ver_patched, param_ops_uint, 0444);
+DEFINE_MODULE_PARAM(sa_ver_patched, param_ops_uint, 0444);
+
+/* ---------------- 1. Virtual DT node kretprobe ---------------- */
+
+static char virtual_prop_name[] = "type";
+static char virtual_prop_val[]  = "HMBIRD_OGKI";
+
+static struct property virtual_hmbird_prop = {
+	.name   = virtual_prop_name,
+	.length = sizeof(virtual_prop_val),
+	.value  = virtual_prop_val,
+	.next   = NULL,
+};
+
+static struct device_node virtual_hmbird_node = {
+	.name       = "version_type",
+	.phandle    = 0,
+	.full_name  = TARGET_DT_PATH,
+	.properties = &virtual_hmbird_prop,
+};
+
+struct of_probe_ctx {
+	u8 matched;
+};
+
+int of_find_node_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	const char *path = (const char *)regs->regs[0];
+	char buf[TARGET_DT_PATH_LEN + 2];
+
+	if (!READ_ONCE(enabled) || !path)
+		return 1;
+
+	if (copy_from_kernel_nofault(buf, path, TARGET_DT_PATH_LEN + 1) != 0)
+		return 1;
+	buf[TARGET_DT_PATH_LEN + 1] = '\0';
+
+	if (strncmp(buf, TARGET_DT_PATH, TARGET_DT_PATH_LEN + 1) != 0)
+		return 1;
+
+	((struct of_probe_ctx *)ri->data)->matched = 1;
+	return 0;
+}
+
+int of_find_node_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct of_probe_ctx *ctx = (struct of_probe_ctx *)ri->data;
+
+	if (!ctx->matched || !READ_ONCE(enabled))
+		return 0;
+
+	if (regs->regs[0] == 0) {
+		unsigned int hits = READ_ONCE(dt_hits) + 1;
+		regs->regs[0] = (u64)&virtual_hmbird_node;
+		WRITE_ONCE(dt_hits, hits);
+		if (READ_ONCE(observe) && hits <= 32)
+			pr_info("dt_hook: returned virtual HMBIRD_OGKI node (hits=%u)\n", hits);
+	}
+	return 0;
+}
+
+static struct kretprobe of_find_krp = {
+	.kp.symbol_name = "of_find_node_opts_by_path",
+	.entry_handler  = of_find_node_entry,
+	.handler        = of_find_node_ret,
+	.data_size      = sizeof(struct of_probe_ctx),
+	.maxactive      = 32,
+};
+
+static bool of_krp_registered;
+
+/* ---------------- 2. Kallsyms helpers ---------------- */
+
+static kallsyms_lookup_name_fn fn_kallsyms_lookup_name;
+static kallsyms_on_each_symbol_fn fn_kallsyms_each;
+static module_kallsyms_on_each_symbol_fn fn_mod_ksym_each;
+
+static __nocfi unsigned long lookup_sym(const char *name)
+{
+	return fn_kallsyms_lookup_name(name);
+}
+
+static __nocfi int iter_vmlinux_syms(ksym_iter_cb_t cb, void *data)
+{
+	return fn_kallsyms_each(cb, data);
+}
+
+static __nocfi int iter_mod_syms(const char *modname, ksym_iter_cb_t cb, void *data)
+{
+	return fn_mod_ksym_each(modname, cb, data);
+}
+
+static __nocfi void call_shadow_tick_timer_init(shadow_tick_timer_init_fn fn)
+{
+	fn();
+}
+
+static int resolve_kallsyms(void)
+{
+	struct kprobe kp;
+	int ret;
+
+	for (size_t i = 0; i < sizeof(kp); i++)
+		((u8 *)&kp)[i] = 0;
+	kp.symbol_name = "kallsyms_lookup_name";
+
+	ret = register_kprobe(&kp);
+	if (ret < 0) {
+		pr_err("register_kprobe(kallsyms_lookup_name) failed: %d\n", ret);
+		return ret;
+	}
+	fn_kallsyms_lookup_name = (kallsyms_lookup_name_fn)kp.addr;
+	unregister_kprobe(&kp);
+
+	if (!fn_kallsyms_lookup_name)
+		return -ENOENT;
+
+	fn_kallsyms_each = (kallsyms_on_each_symbol_fn)
+		lookup_sym("kallsyms_on_each_symbol");
+	fn_mod_ksym_each = (module_kallsyms_on_each_symbol_fn)
+		lookup_sym("module_kallsyms_on_each_symbol");
+	if (!fn_kallsyms_each || !fn_mod_ksym_each)
+		return -ENOENT;
+
+	return 0;
+}
+
+/* ---------------- 3. vmlinux procfs & shadow_tick table ---------------- */
+
+enum proc_parent_id {
+	DIR_ROOT = 0,
+	DIR_SLIM_WALT,
+	DIR_SLIM_FREQ_GOV,
+};
+
+struct hmbird_proc_spec {
+	const char *entry_name;
+	enum proc_parent_id parent;
+	const char *ops_sym;
+	const char *data_sym;
+};
+
+static const struct hmbird_proc_spec proc_specs[] = {
+	{ "scx_enable",             DIR_ROOT,          "scx_enable_proc_ops",                     "scx_enable" },
+	{ "partial_ctrl",           DIR_ROOT,          "hmbird_common_proc_ops",                  "partial_enable" },
+	{ "cpuctrl_high",           DIR_ROOT,          "hmbird_common_proc_ops",                  "cpuctrl_high_ratio" },
+	{ "cpuctrl_low",            DIR_ROOT,          "hmbird_common_proc_ops",                  "cpuctrl_low_ratio" },
+	{ "slim_stats",             DIR_ROOT,          "hmbird_common_proc_ops",                  "slim_stats" },
+	{ "hmbirdcore_debug",       DIR_ROOT,          "hmbird_common_proc_ops",                  "hmbirdcore_debug" },
+	{ "slim_for_app",           DIR_ROOT,          "hmbird_common_proc_ops",                  "slim_for_app" },
+	{ "misfit_ds",              DIR_ROOT,          "hmbird_common_proc_ops",                  "misfit_ds" },
+	{ "scx_shadow_tick_enable", DIR_ROOT,          "hmbird_common_proc_ops",                  "highres_tick_ctrl" },
+	{ "highres_tick_ctrl_dbg",  DIR_ROOT,          "hmbird_common_proc_ops",                  "highres_tick_ctrl_dbg" },
+	{ "cpu7_tl",                DIR_ROOT,          "hmbird_common_proc_ops",                  "cpu7_tl" },
+	{ "cpu_cluster_masks",      DIR_ROOT,          "cpu_cluster_masks_proc_ops",              "cpu_cluster_masks" },
+	{ "save_gov",               DIR_ROOT,          "save_gov_proc_ops",                       "save_gov" },
+	{ "heartbeat",              DIR_ROOT,          "hmbird_common_proc_ops",                  "heartbeat" },
+	{ "heartbeat_enable",       DIR_ROOT,          "hmbird_common_proc_ops",                  "heartbeat_enable" },
+	{ "watchdog_enable",        DIR_ROOT,          "hmbird_common_proc_ops",                  "watchdog_enable" },
+	{ "isolate_ctrl",           DIR_ROOT,          "hmbird_common_proc_ops",                  "isolate_ctrl" },
+	{ "parctrl_high_ratio",     DIR_ROOT,          "hmbird_common_proc_ops",                  "parctrl_high_ratio" },
+	{ "parctrl_low_ratio",      DIR_ROOT,          "hmbird_common_proc_ops",                  "parctrl_low_ratio" },
+	{ "isoctrl_high_ratio",     DIR_ROOT,          "hmbird_common_proc_ops",                  "isoctrl_high_ratio" },
+	{ "isoctrl_low_ratio",      DIR_ROOT,          "hmbird_common_proc_ops",                  "isoctrl_low_ratio" },
+	{ "iso_free_rescue",        DIR_ROOT,          "hmbird_common_proc_ops",                  "iso_free_rescue" },
+	{ "parctrl_high_ratio_l",   DIR_ROOT,          "hmbird_common_proc_ops",                  "parctrl_high_ratio_l" },
+	{ "parctrl_low_ratio_l",    DIR_ROOT,          "hmbird_common_proc_ops",                  "parctrl_low_ratio_l" },
+	{ "hmbird_stats",           DIR_ROOT,          "hmbird_stats_proc_ops",                   NULL },
+	{ "yield_opt",              DIR_ROOT,          "yield_opt_proc_ops",                      "yield_opt_params" },
+	{ "boost_policy",           DIR_ROOT,          "boost_policy_proc_ops",                   "boost_policy_params" },
+	{ "tick_hit",               DIR_ROOT,          "tick_hit_proc_ops",                       "tick_hit_params" },
+	{ "hmbird_preempt_policy",  DIR_ROOT,          "hmbird_common_proc_ops",                  "hmbird_preempt_policy" },
+	{ "light_preiod_thres",     DIR_ROOT,          "hmbird_common_proc_ops",                  "light_preiod_thres" },
+	{ "slim_walt_ctrl",         DIR_SLIM_WALT,     "slim_walt_ctrl_proc_ops",                 "slim_walt_ctrl" },
+	{ "slim_walt_dump",         DIR_SLIM_WALT,     "hmbird_common_proc_ops",                  "slim_walt_dump" },
+	{ "slim_walt_policy",       DIR_SLIM_WALT,     "hmbird_common_proc_ops",                  "slim_walt_policy" },
+	{ "frame_per_sec",          DIR_SLIM_WALT,     "sched_ravg_window_frame_per_sec_proc_ops","sched_ravg_window_frame_per_sec" },
+	{ "slim_gov_debug",         DIR_SLIM_FREQ_GOV, "hmbird_common_proc_ops",                  "slim_gov_debug" },
+	{ "scx_gov_ctrl",           DIR_SLIM_FREQ_GOV, "hmbird_common_proc_ops",                  "scx_gov_ctrl" },
+	{ "cluster_separate",       DIR_ROOT,          "hmbird_common_proc_ops",                  "cluster_separate" },
+	{ "uclamp_ctrl",            DIR_ROOT,          "hmbird_common_proc_ops",                  "uclamp_ctrl" },
+};
+
+struct vmlinux_sym_ctx {
+	unsigned long etext;
+	unsigned long kend;
+	unsigned long ops_addrs[ARRAY_SIZE(proc_specs)];
+	unsigned long data_addrs[ARRAY_SIZE(proc_specs)];
+	unsigned long shadow_tick_init_fn;
+	unsigned long shadow_tick_flag_addr;
+	unsigned long vm_hmbird_ver_addr;
+	unsigned long scx_enable_addr;
+	unsigned long highres_tick_ctrl_addr;
+	unsigned long runqueues_addr;
+	unsigned long hmbird_module_loaded_addr;
+};
+
+int vmlinux_ksym_collect_cb(void *data, const char *name, unsigned long addr)
+{
+	struct vmlinux_sym_ctx *ctx = (struct vmlinux_sym_ctx *)data;
+	size_t i;
+
+	if (!name || !addr)
+		return 0;
+
+	if (addr < ctx->etext) {
+		if (!ctx->shadow_tick_init_fn && strcmp(name, "shadow_tick_timer_init") == 0)
+			ctx->shadow_tick_init_fn = addr;
+		return 0;
+	}
+
+	if (addr >= ctx->kend)
+		return 0;
+
+	if (!ctx->shadow_tick_flag_addr && strcmp(name, "shadow_tick_timer_init_flag") == 0)
+		ctx->shadow_tick_flag_addr = addr;
+	else if (!ctx->vm_hmbird_ver_addr && strcmp(name, "hmbird_version_type") == 0)
+		ctx->vm_hmbird_ver_addr = addr;
+	else if (!ctx->runqueues_addr && strcmp(name, "runqueues") == 0)
+		ctx->runqueues_addr = addr;
+	else if (!ctx->hmbird_module_loaded_addr && strcmp(name, "hmbird_module_loaded") == 0)
+		ctx->hmbird_module_loaded_addr = addr;
+
+	for (i = 0; i < ARRAY_SIZE(proc_specs); i++) {
+		if (!ctx->ops_addrs[i] && strcmp(name, proc_specs[i].ops_sym) == 0)
+			ctx->ops_addrs[i] = addr;
+		if (proc_specs[i].data_sym && !ctx->data_addrs[i] &&
+		    strcmp(name, proc_specs[i].data_sym) == 0) {
+			ctx->data_addrs[i] = addr;
+			if (strcmp(proc_specs[i].data_sym, "scx_enable") == 0)
+				ctx->scx_enable_addr = addr;
+			else if (strcmp(proc_specs[i].data_sym, "highres_tick_ctrl") == 0)
+				ctx->highres_tick_ctrl_addr = addr;
+		}
+	}
+	return 0;
+}
+
+/* ---------------- 4. Stage-1 vendor_boot module patching ---------------- */
+
+struct mod_collect_ctx {
+	unsigned long hmbird_ver_addrs[16];
+	unsigned int hmbird_ver_cnt;
+	unsigned long hmbird_ops_addr;
+	unsigned long sa_hmbird_ops_addr;
+	unsigned long walt_rq_addr;
+};
+
+int mod_ksym_collect_cb(void *data, const char *name, unsigned long addr)
+{
+	struct mod_collect_ctx *ctx = (struct mod_collect_ctx *)data;
+
+	if (!name || !addr)
+		return 0;
+
+	if (strcmp(name, "hmbird_version_type") == 0) {
+		if (ctx->hmbird_ver_cnt < ARRAY_SIZE(ctx->hmbird_ver_addrs))
+			ctx->hmbird_ver_addrs[ctx->hmbird_ver_cnt++] = addr;
+	} else if (strcmp(name, "hmbird_ops") == 0 && !ctx->hmbird_ops_addr) {
+		ctx->hmbird_ops_addr = addr;
+	} else if (strcmp(name, "sa_hmbird_ops") == 0 && !ctx->sa_hmbird_ops_addr) {
+		ctx->sa_hmbird_ops_addr = addr;
+	} else if (strcmp(name, "walt_rq") == 0 && !ctx->walt_rq_addr) {
+		ctx->walt_rq_addr = addr;
+	}
+	return 0;
+}
+
+static struct vmlinux_sym_ctx g_vctx;
+static bool we_created_procfs;
+static bool we_inited_shadow_tick;
+static u32 orig_vm_hmbird_ver;
+
+static int setup_vmlinux_control_plane(void)
+{
+	struct proc_dir_entry *dirs[3] = { NULL, NULL, NULL };
+	u32 vm_ver = 0, hml = 0;
+	u8 st_flag = 0;
+	size_t i;
+
+	for (i = 0; i < sizeof(g_vctx); i++)
+		((u8 *)&g_vctx)[i] = 0;
+
+	g_vctx.etext = lookup_sym("_etext");
+	g_vctx.kend  = lookup_sym("_end");
+	if (!g_vctx.etext || !g_vctx.kend || g_vctx.etext >= g_vctx.kend) {
+		pr_err("failed to resolve _etext/_end\n");
+		return -ENOENT;
+	}
+
+	iter_vmlinux_syms(vmlinux_ksym_collect_cb, &g_vctx);
+
+	if (!g_vctx.vm_hmbird_ver_addr || !g_vctx.shadow_tick_init_fn ||
+	    !g_vctx.shadow_tick_flag_addr || !g_vctx.scx_enable_addr ||
+	    !g_vctx.runqueues_addr || !g_vctx.hmbird_module_loaded_addr) {
+		pr_err("missing core vmlinux symbols\n");
+		return -ENOENT;
+	}
+
+	if (copy_from_kernel_nofault(&hml, (const void *)g_vctx.hmbird_module_loaded_addr, sizeof(hml)) != 0 ||
+	    hml != 1) {
+		pr_err("hmbird_module_loaded=%u (expected 1); kernel does not have OGKI ready\n", hml);
+		return -EINVAL;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(proc_specs); i++) {
+		if (!g_vctx.ops_addrs[i] ||
+		    (proc_specs[i].data_sym && !g_vctx.data_addrs[i])) {
+			pr_err("missing vmlinux proc symbol for %s\n", proc_specs[i].entry_name);
+			return -ENOENT;
+		}
+	}
+
+	if (copy_from_kernel_nofault(&vm_ver, (const void *)g_vctx.vm_hmbird_ver_addr, sizeof(vm_ver)) != 0)
+		return -EFAULT;
+
+	if (vm_ver == HMBIRD_OGKI_VERSION) {
+		pr_info("vmlinux already HMBIRD_OGKI_VERSION; skipping procfs/shadow_tick rebuild\n");
+		return 0;
+	}
+	if (vm_ver != HMBIRD_UNKNOW_VERSION && vm_ver != HMBIRD_UNINIT) {
+		pr_err("unexpected vmlinux hmbird_version_type=%u\n", vm_ver);
+		return -EINVAL;
+	}
+	orig_vm_hmbird_ver = vm_ver;
+
+	dirs[DIR_ROOT] = proc_mkdir("hmbird_sched", NULL);
+	if (!dirs[DIR_ROOT])
+		return -ENOMEM;
+
+	dirs[DIR_SLIM_WALT] = proc_mkdir("slim_walt", dirs[DIR_ROOT]);
+	if (!dirs[DIR_SLIM_WALT])
+		goto err_proc;
+
+	dirs[DIR_SLIM_FREQ_GOV] = proc_mkdir("slim_freq_gov", dirs[DIR_ROOT]);
+	if (!dirs[DIR_SLIM_FREQ_GOV])
+		goto err_proc;
+
+	for (i = 0; i < ARRAY_SIZE(proc_specs); i++) {
+		if (!proc_create_data(proc_specs[i].entry_name,
+				      HMBIRD_PROC_PERM,
+				      dirs[proc_specs[i].parent],
+				      (const struct proc_ops *)g_vctx.ops_addrs[i],
+				      (void *)g_vctx.data_addrs[i])) {
+			pr_err("proc_create_data(%s) failed\n", proc_specs[i].entry_name);
+			goto err_proc;
+		}
+		WRITE_ONCE(proc_entries_created, READ_ONCE(proc_entries_created) + 1);
+	}
+	we_created_procfs = true;
+
+	if (copy_from_kernel_nofault(&st_flag, (const void *)g_vctx.shadow_tick_flag_addr, sizeof(st_flag)) != 0)
+		goto err_proc;
+
+	if (st_flag == 0) {
+		call_shadow_tick_timer_init((shadow_tick_timer_init_fn)g_vctx.shadow_tick_init_fn);
+		smp_wmb();
+		WRITE_ONCE(*(u8 *)g_vctx.shadow_tick_flag_addr, 1);
+		we_inited_shadow_tick = true;
+		WRITE_ONCE(shadow_tick_inited, true);
+	}
+
+	smp_wmb();
+	WRITE_ONCE(*(u32 *)g_vctx.vm_hmbird_ver_addr, HMBIRD_OGKI_VERSION);
+	return 0;
+
+err_proc:
+	remove_proc_subtree("hmbird_sched", NULL);
+	WRITE_ONCE(proc_entries_created, 0);
+	return -ENOMEM;
+}
+
+static int patch_vendor_boot_modules(void)
+{
+	struct mod_collect_ctx walt_ctx, sa_ctx;
+	u64 canonical_ops = 0;
+	u64 walt_ops_cur = 0, sa_ops_cur = 0;
+	u64 cpu_hrq[32];
+	u64 cpu_wrq[32];
+	u32 cpu_mask = 0;
+	int cpu;
+	unsigned int i;
+
+	for (size_t k = 0; k < sizeof(walt_ctx); k++)
+		((u8 *)&walt_ctx)[k] = 0;
+	for (size_t k = 0; k < sizeof(sa_ctx); k++)
+		((u8 *)&sa_ctx)[k] = 0;
+	for (cpu = 0; cpu < 32; cpu++) {
+		cpu_hrq[cpu] = 0;
+		cpu_wrq[cpu] = 0;
+	}
+
+	iter_mod_syms("sched_walt", mod_ksym_collect_cb, &walt_ctx);
+	iter_mod_syms("oplus_bsp_sched_assist", mod_ksym_collect_cb, &sa_ctx);
+
+	if (!walt_ctx.hmbird_ops_addr || !walt_ctx.walt_rq_addr || walt_ctx.hmbird_ver_cnt == 0) {
+		pr_err("sched_walt symbols incomplete (ops=%px wrq=%px ver_cnt=%u)\n",
+		       (void *)walt_ctx.hmbird_ops_addr,
+		       (void *)walt_ctx.walt_rq_addr,
+		       walt_ctx.hmbird_ver_cnt);
+		return -ENOENT;
+	}
+	if (!sa_ctx.sa_hmbird_ops_addr || sa_ctx.hmbird_ver_cnt == 0) {
+		pr_err("oplus_bsp_sched_assist symbols incomplete (sa_ops=%px ver_cnt=%u)\n",
+		       (void *)sa_ctx.sa_hmbird_ops_addr,
+		       sa_ctx.hmbird_ver_cnt);
+		return -ENOENT;
+	}
+
+	/* Phase A: Validate ALL original values BEFORE writing a single byte */
+	for (cpu = 0; cpu < 32; cpu++) {
+		unsigned long rq_addr, wrq_addr;
+		u64 ops_p = 0, hrq_p = 0, cur_sum_p = 0, cur_win_p = 0;
+		u32 wrq_win = 0;
+
+		if (!cpu_present(cpu))
+			continue;
+
+		rq_addr  = g_vctx.runqueues_addr + __per_cpu_offset[cpu];
+		wrq_addr = walt_ctx.walt_rq_addr + __per_cpu_offset[cpu];
+
+		if (copy_from_kernel_nofault(&ops_p, (const void *)(rq_addr + RQ_OFF_HMBIRD_OPS), sizeof(ops_p)) != 0 ||
+		    copy_from_kernel_nofault(&hrq_p, (const void *)(rq_addr + RQ_OFF_HMBIRD_RQ), sizeof(hrq_p)) != 0 ||
+		    !ops_p || !hrq_p) {
+			pr_err("cpu%d invalid rq hmbird ptrs (ops=%px hrq=%px)\n",
+			       cpu, (void *)ops_p, (void *)hrq_p);
+			return -EINVAL;
+		}
+		if (!canonical_ops)
+			canonical_ops = ops_p;
+
+		if (copy_from_kernel_nofault(&cur_sum_p, (const void *)(hrq_p + HRQ_OFF_PREV_RUNNABLE_SUM_FIXED), sizeof(cur_sum_p)) != 0 ||
+		    copy_from_kernel_nofault(&cur_win_p, (const void *)(hrq_p + HRQ_OFF_PREV_WINDOW_SIZE), sizeof(cur_win_p)) != 0 ||
+		    copy_from_kernel_nofault(&wrq_win, (const void *)(wrq_addr + WRQ_OFF_PREV_WINDOW_SIZE), sizeof(wrq_win)) != 0) {
+			pr_err("cpu%d fault reading hrq/wrq fields\n", cpu);
+			return -EFAULT;
+		}
+
+		if (wrq_win == 0 || wrq_win > 100000000U) {
+			pr_err("cpu%d unexpected wrq->prev_window_size=%u; aborting\n", cpu, wrq_win);
+			return -EINVAL;
+		}
+		if ((cur_sum_p != 0 && cur_sum_p != wrq_addr + WRQ_OFF_PREV_RUNNABLE_SUM_FIXED) ||
+		    (cur_win_p != 0 && cur_win_p != wrq_addr + WRQ_OFF_PREV_WINDOW_SIZE)) {
+			pr_err("cpu%d unexpected hrq ptrs (sum=%px win=%px)\n",
+			       cpu, (void *)cur_sum_p, (void *)cur_win_p);
+			return -EINVAL;
+		}
+
+		cpu_hrq[cpu] = hrq_p;
+		cpu_wrq[cpu] = wrq_addr;
+		cpu_mask |= (1U << cpu);
+	}
+
+	if (!canonical_ops || cpu_mask == 0)
+		return -EINVAL;
+
+	if (copy_from_kernel_nofault(&walt_ops_cur, (const void *)walt_ctx.hmbird_ops_addr, sizeof(walt_ops_cur)) != 0 ||
+	    copy_from_kernel_nofault(&sa_ops_cur, (const void *)sa_ctx.sa_hmbird_ops_addr, sizeof(sa_ops_cur)) != 0)
+		return -EFAULT;
+
+	if (walt_ops_cur != 0 && walt_ops_cur != canonical_ops) {
+		pr_err("unexpected sched_walt:hmbird_ops=%px\n", (void *)walt_ops_cur);
+		return -EINVAL;
+	}
+	if (sa_ops_cur != 0 && sa_ops_cur != canonical_ops) {
+		pr_err("unexpected sched_assist:sa_hmbird_ops=%px\n", (void *)sa_ops_cur);
+		return -EINVAL;
+	}
+
+	for (i = 0; i < walt_ctx.hmbird_ver_cnt; i++) {
+		u32 v = 0;
+		if (copy_from_kernel_nofault(&v, (const void *)walt_ctx.hmbird_ver_addrs[i], sizeof(v)) != 0)
+			return -EFAULT;
+		if (v != HMBIRD_UNINIT && v != HMBIRD_UNKNOW_VERSION && v != HMBIRD_OGKI_VERSION) {
+			pr_err("unexpected sched_walt hmbird_version_type[%u]=%u\n", i, v);
+			return -EINVAL;
+		}
+	}
+	for (i = 0; i < sa_ctx.hmbird_ver_cnt; i++) {
+		u32 v = 0;
+		if (copy_from_kernel_nofault(&v, (const void *)sa_ctx.hmbird_ver_addrs[i], sizeof(v)) != 0)
+			return -EFAULT;
+		if (v != HMBIRD_UNINIT && v != HMBIRD_UNKNOW_VERSION && v != HMBIRD_OGKI_VERSION) {
+			pr_err("unexpected sched_assist hmbird_version_type[%u]=%u\n", i, v);
+			return -EINVAL;
+		}
+	}
+
+	/* Phase B: Populate all pointers FIRST */
+	if (walt_ops_cur == 0) {
+		WRITE_ONCE(*(u64 *)walt_ctx.hmbird_ops_addr, canonical_ops);
+		WRITE_ONCE(walt_ops_patched, true);
+	}
+	if (sa_ops_cur == 0) {
+		WRITE_ONCE(*(u64 *)sa_ctx.sa_hmbird_ops_addr, canonical_ops);
+		WRITE_ONCE(sa_ops_patched, true);
+	}
+	for (cpu = 0; cpu < 32; cpu++) {
+		if (!(cpu_mask & (1U << cpu)))
+			continue;
+		u64 target_sum = cpu_wrq[cpu] + WRQ_OFF_PREV_RUNNABLE_SUM_FIXED;
+		u64 target_win = cpu_wrq[cpu] + WRQ_OFF_PREV_WINDOW_SIZE;
+		u64 *p_sum = (u64 *)(cpu_hrq[cpu] + HRQ_OFF_PREV_RUNNABLE_SUM_FIXED);
+		u64 *p_win = (u64 *)(cpu_hrq[cpu] + HRQ_OFF_PREV_WINDOW_SIZE);
+
+		if (READ_ONCE(*p_sum) == 0 || READ_ONCE(*p_win) == 0) {
+			WRITE_ONCE(*p_sum, target_sum);
+			WRITE_ONCE(*p_win, target_win);
+			WRITE_ONCE(hrq_cpus_patched, READ_ONCE(hrq_cpus_patched) + 1);
+		}
+	}
+
+	/* Phase C: Full store barrier BEFORE publishing HMBIRD_OGKI_VERSION */
+	smp_wmb();
+
+	for (i = 0; i < walt_ctx.hmbird_ver_cnt; i++) {
+		u32 *vp = (u32 *)walt_ctx.hmbird_ver_addrs[i];
+		if (READ_ONCE(*vp) != HMBIRD_OGKI_VERSION) {
+			WRITE_ONCE(*vp, HMBIRD_OGKI_VERSION);
+			WRITE_ONCE(walt_ver_patched, READ_ONCE(walt_ver_patched) + 1);
+		}
+	}
+	for (i = 0; i < sa_ctx.hmbird_ver_cnt; i++) {
+		u32 *vp = (u32 *)sa_ctx.hmbird_ver_addrs[i];
+		if (READ_ONCE(*vp) != HMBIRD_OGKI_VERSION) {
+			WRITE_ONCE(*vp, HMBIRD_OGKI_VERSION);
+			WRITE_ONCE(sa_ver_patched, READ_ONCE(sa_ver_patched) + 1);
+		}
+	}
+
+	pr_info("patched vendor_boot modules: walt_ops=%d sa_ops=%d hrq_cpus=%u walt_ver=%u sa_ver=%u\n",
+		(int)walt_ops_patched, (int)sa_ops_patched,
+		READ_ONCE(hrq_cpus_patched),
+		READ_ONCE(walt_ver_patched),
+		READ_ONCE(sa_ver_patched));
+	return 0;
+}
+
+int __init init_module(void)
+{
+	int ret;
+
+	pr_info("init_module start (enabled=%d observe=%d)\n",
+		(int)enabled, (int)observe);
+
+	ret = resolve_kallsyms();
+	if (ret)
+		return ret;
+
+	ret = register_kretprobe(&of_find_krp);
+	if (ret < 0) {
+		pr_err("register_kretprobe(of_find_node_opts_by_path) failed: %d\n", ret);
+		return ret;
+	}
+	of_krp_registered = true;
+
+	ret = setup_vmlinux_control_plane();
+	if (ret < 0)
+		goto err_unreg;
+
+	ret = patch_vendor_boot_modules();
+	if (ret < 0)
+		goto err_proc;
+
+	pr_info("HMBIRD_OGKI runtime enablement complete (proc=%u st=%d hrq=%u walt_ver=%u sa_ver=%u)\n",
+		READ_ONCE(proc_entries_created),
+		(int)READ_ONCE(shadow_tick_inited),
+		READ_ONCE(hrq_cpus_patched),
+		READ_ONCE(walt_ver_patched),
+		READ_ONCE(sa_ver_patched));
+	return 0;
+
+err_proc:
+	if (we_created_procfs) {
+		remove_proc_subtree("hmbird_sched", NULL);
+		we_created_procfs = false;
+	}
+	if (we_inited_shadow_tick) {
+		WRITE_ONCE(*(u8 *)g_vctx.shadow_tick_flag_addr, 0);
+		WRITE_ONCE(*(u32 *)g_vctx.vm_hmbird_ver_addr, orig_vm_hmbird_ver);
+		we_inited_shadow_tick = false;
+	}
+err_unreg:
+	unregister_kretprobe(&of_find_krp);
+	of_krp_registered = false;
+	return ret;
+}
+
+void __exit cleanup_module(void)
+{
+	u32 scx_en = 0;
+
+	if (of_krp_registered) {
+		unregister_kretprobe(&of_find_krp);
+		of_krp_registered = false;
+	}
+
+	if (g_vctx.scx_enable_addr)
+		copy_from_kernel_nofault(&scx_en, (const void *)g_vctx.scx_enable_addr, sizeof(scx_en));
+
+	/*
+	 * Note: WALT/SA pointers target permanent vmlinux/walt_rq structures (never
+	 * memory inside this LKM), so leaving them valid avoids any SMP NULL-deref
+	 * race on unload. Only remove procfs when SCX is inactive.
+	 */
+	if (we_created_procfs && scx_en == 0) {
+		remove_proc_subtree("hmbird_sched", NULL);
+		we_created_procfs = false;
+	}
+
+	pr_info("cleanup_module unloaded (dt_hits=%u scx_enable=%u)\n",
+		READ_ONCE(dt_hits), scx_en);
+}

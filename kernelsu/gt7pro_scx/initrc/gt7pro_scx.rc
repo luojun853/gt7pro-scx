@@ -1,0 +1,10 @@
+service gt7pro_scx_early /system/bin/sh /metadata/watchdog/ksu/gt7pro_scx/early_load.sh
+    user root
+    group root
+    disabled
+    oneshot
+    stdio_to_kmsg
+    seclabel u:r:ksu:s0
+
+on early-init
+    exec_start gt7pro_scx_early
