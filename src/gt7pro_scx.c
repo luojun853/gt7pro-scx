@@ -271,51 +271,28 @@ struct vmlinux_sym_ctx {
 	unsigned long hmbird_module_loaded_addr;
 };
 
+struct watchdog_sym_ctx {
+	unsigned long sdata;
+	unsigned long kend;
+	unsigned long addr;
+};
+
+/*
+ * All target vmlinux symbols except watchdog_enable are unique in vmlinux
+ * (watchdog_enable collides between a static .text function and the writable
+ * .bss variable in [_sdata, _end)). Scan until we hit the writable variable
+ * and return 1 immediately to stop kallsyms_on_each_symbol() early.
+ */
 int vmlinux_ksym_collect_cb(void *data, const char *name, unsigned long addr)
 {
-	struct vmlinux_sym_ctx *ctx = (struct vmlinux_sym_ctx *)data;
-	size_t i;
+	struct watchdog_sym_ctx *ctx = (struct watchdog_sym_ctx *)data;
 
-	if (!name || !addr)
+	if (!name || !addr_in_range(addr, ctx->sdata, ctx->kend))
 		return 0;
 
-	if (addr_in_range(addr, ctx->text, ctx->etext)) {
-		if (!ctx->shadow_tick_init_fn && strcmp(name, "shadow_tick_timer_init") == 0)
-			ctx->shadow_tick_init_fn = addr;
-		return 0;
-	}
-
-	if (!addr_in_range(addr, ctx->etext, ctx->kend))
-		return 0;
-
-	/* Writable vmlinux globals must reside strictly within [_sdata, _end) */
-	if (addr_in_range(addr, ctx->sdata, ctx->kend)) {
-		if (!ctx->shadow_tick_flag_addr && strcmp(name, "shadow_tick_timer_init_flag") == 0)
-			ctx->shadow_tick_flag_addr = addr;
-		else if (!ctx->vm_hmbird_ver_addr && strcmp(name, "hmbird_version_type") == 0)
-			ctx->vm_hmbird_ver_addr = addr;
-		else if (!ctx->hmbird_module_loaded_addr && strcmp(name, "hmbird_module_loaded") == 0)
-			ctx->hmbird_module_loaded_addr = addr;
-	}
-
-	/* Per-CPU runqueues lives in .data..percpu ([_etext, _end)) */
-	if (!ctx->runqueues_addr && strcmp(name, "runqueues") == 0)
-		ctx->runqueues_addr = addr;
-
-	for (i = 0; i < ARRAY_SIZE(proc_specs); i++) {
-		/* *_proc_ops structs reside in .rodata ([_etext, _sdata)) */
-		if (!ctx->ops_addrs[i] && strcmp(name, proc_specs[i].ops_sym) == 0)
-			ctx->ops_addrs[i] = addr;
-		/* Mutable procfs backing variables reside in [_sdata, _end) */
-		if (addr_in_range(addr, ctx->sdata, ctx->kend) &&
-		    proc_specs[i].data_sym && !ctx->data_addrs[i] &&
-		    strcmp(name, proc_specs[i].data_sym) == 0) {
-			ctx->data_addrs[i] = addr;
-			if (strcmp(proc_specs[i].data_sym, "scx_enable") == 0)
-				ctx->scx_enable_addr = addr;
-			else if (strcmp(proc_specs[i].data_sym, "highres_tick_ctrl") == 0)
-				ctx->highres_tick_ctrl_addr = addr;
-		}
+	if (strcmp(name, "watchdog_enable") == 0) {
+		ctx->addr = addr;
+		return 1;
 	}
 	return 0;
 }
@@ -372,6 +349,8 @@ static u32 orig_vm_hmbird_ver;
 
 static int resolve_and_validate_vmlinux(u32 *out_vm_ver)
 {
+	struct watchdog_sym_ctx wd_ctx;
+	unsigned long common_ops_addr;
 	u32 vm_ver = 0, hml = 0, st_insn = 0;
 	size_t i;
 
@@ -388,7 +367,76 @@ static int resolve_and_validate_vmlinux(u32 *out_vm_ver)
 		return -ENOENT;
 	}
 
-	iter_vmlinux_syms(vmlinux_ksym_collect_cb, &g_vctx);
+	/* Resolve unique core vmlinux symbols directly via lookup_sym() */
+	g_vctx.shadow_tick_init_fn       = lookup_sym("shadow_tick_timer_init");
+	g_vctx.shadow_tick_flag_addr     = lookup_sym("shadow_tick_timer_init_flag");
+	g_vctx.vm_hmbird_ver_addr        = lookup_sym("hmbird_version_type");
+	g_vctx.hmbird_module_loaded_addr = lookup_sym("hmbird_module_loaded");
+	g_vctx.runqueues_addr            = lookup_sym("runqueues");
+
+	/* Resolve hmbird_common_proc_ops ONCE and reuse across all 28 entries */
+	common_ops_addr = lookup_sym("hmbird_common_proc_ops");
+	if (!common_ops_addr) {
+		pr_err("missing vmlinux symbol hmbird_common_proc_ops\n");
+		return -ENOENT;
+	}
+	if (!addr_in_range(common_ops_addr, g_vctx.etext, g_vctx.kend)) {
+		pr_err("hmbird_common_proc_ops=%px outside [_etext, _end)\n",
+		       (void *)common_ops_addr);
+		return -EINVAL;
+	}
+
+	/* Resolve colliding watchdog_enable inside [_sdata, _end) with early exit */
+	wd_ctx.sdata = g_vctx.sdata;
+	wd_ctx.kend  = g_vctx.kend;
+	wd_ctx.addr  = 0;
+	iter_vmlinux_syms(vmlinux_ksym_collect_cb, &wd_ctx);
+
+	for (i = 0; i < ARRAY_SIZE(proc_specs); i++) {
+		unsigned long ops_addr;
+
+		if (strcmp(proc_specs[i].ops_sym, "hmbird_common_proc_ops") == 0)
+			ops_addr = common_ops_addr;
+		else
+			ops_addr = lookup_sym(proc_specs[i].ops_sym);
+
+		if (!ops_addr) {
+			pr_err("missing vmlinux proc ops %s for %s\n",
+			       proc_specs[i].ops_sym, proc_specs[i].entry_name);
+			return -ENOENT;
+		}
+		if (!addr_in_range(ops_addr, g_vctx.etext, g_vctx.kend)) {
+			pr_err("vmlinux proc ops %s=%px outside [_etext, _end)\n",
+			       proc_specs[i].ops_sym, (void *)ops_addr);
+			return -EINVAL;
+		}
+		g_vctx.ops_addrs[i] = ops_addr;
+
+		if (proc_specs[i].data_sym) {
+			unsigned long data_addr;
+
+			if (strcmp(proc_specs[i].data_sym, "watchdog_enable") == 0)
+				data_addr = wd_ctx.addr;
+			else
+				data_addr = lookup_sym(proc_specs[i].data_sym);
+
+			if (!data_addr) {
+				pr_err("missing vmlinux proc data %s for %s\n",
+				       proc_specs[i].data_sym, proc_specs[i].entry_name);
+				return -ENOENT;
+			}
+			if (!addr_in_range(data_addr, g_vctx.sdata, g_vctx.kend)) {
+				pr_err("vmlinux proc data %s=%px outside [_sdata, _end)\n",
+				       proc_specs[i].data_sym, (void *)data_addr);
+				return -EINVAL;
+			}
+			g_vctx.data_addrs[i] = data_addr;
+			if (strcmp(proc_specs[i].data_sym, "scx_enable") == 0)
+				g_vctx.scx_enable_addr = data_addr;
+			else if (strcmp(proc_specs[i].data_sym, "highres_tick_ctrl") == 0)
+				g_vctx.highres_tick_ctrl_addr = data_addr;
+		}
+	}
 
 	if (!g_vctx.vm_hmbird_ver_addr || !g_vctx.shadow_tick_init_fn ||
 	    !g_vctx.shadow_tick_flag_addr || !g_vctx.scx_enable_addr ||
@@ -404,10 +452,19 @@ static int resolve_and_validate_vmlinux(u32 *out_vm_ver)
 		return -EINVAL;
 	}
 	if (!addr_in_range(g_vctx.shadow_tick_flag_addr, g_vctx.sdata, g_vctx.kend) ||
-	    !addr_in_range(g_vctx.vm_hmbird_ver_addr, g_vctx.sdata, g_vctx.kend)) {
-		pr_err("vmlinux write target outside [_sdata, _end) (st_flag=%px vm_ver=%px)\n",
+	    !addr_in_range(g_vctx.vm_hmbird_ver_addr, g_vctx.sdata, g_vctx.kend) ||
+	    !addr_in_range(g_vctx.hmbird_module_loaded_addr, g_vctx.sdata, g_vctx.kend) ||
+	    !addr_in_range(g_vctx.scx_enable_addr, g_vctx.sdata, g_vctx.kend) ||
+	    !addr_in_range(g_vctx.highres_tick_ctrl_addr, g_vctx.sdata, g_vctx.kend)) {
+		pr_err("vmlinux writable target outside [_sdata, _end) (st_flag=%px vm_ver=%px hml=%px)\n",
 		       (void *)g_vctx.shadow_tick_flag_addr,
-		       (void *)g_vctx.vm_hmbird_ver_addr);
+		       (void *)g_vctx.vm_hmbird_ver_addr,
+		       (void *)g_vctx.hmbird_module_loaded_addr);
+		return -EINVAL;
+	}
+	if (!addr_in_range(g_vctx.runqueues_addr, g_vctx.etext, g_vctx.kend)) {
+		pr_err("runqueues=%px outside [_etext, _end)\n",
+		       (void *)g_vctx.runqueues_addr);
 		return -EINVAL;
 	}
 
@@ -429,14 +486,6 @@ static int resolve_and_validate_vmlinux(u32 *out_vm_ver)
 	    hml != 1) {
 		pr_err("hmbird_module_loaded=%u (expected 1); kernel does not have OGKI ready\n", hml);
 		return -EINVAL;
-	}
-
-	for (i = 0; i < ARRAY_SIZE(proc_specs); i++) {
-		if (!g_vctx.ops_addrs[i] ||
-		    (proc_specs[i].data_sym && !g_vctx.data_addrs[i])) {
-			pr_err("missing vmlinux proc symbol for %s\n", proc_specs[i].entry_name);
-			return -ENOENT;
-		}
 	}
 
 	if (copy_from_kernel_nofault(&vm_ver, (const void *)g_vctx.vm_hmbird_ver_addr, sizeof(vm_ver)) != 0)
