@@ -1,6 +1,6 @@
 id=gt7pro_scx
 name=GT7 Pro SCX (HMBIRD_OGKI) Enabler
-version=1.0.0
-versionCode=100
+version=1.1.0
+versionCode=110
 author=gt7pro-scx
 description=Systemless HMBIRD_OGKI & scx cpufreq enabler for Realme GT7 Pro (RMX5010, 6.6.118) on stock DTBO via KernelSU initrc early-init LKM.
