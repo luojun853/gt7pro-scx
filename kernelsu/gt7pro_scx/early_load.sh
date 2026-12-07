@@ -13,6 +13,8 @@ PREV_LOG="$STAGE_DIR/boot.prev.log"
 CONF_FILE="$STAGE_DIR/profile.conf"
 
 EXPECTED_KERNEL_RELEASE="6.6.118-android15-8-gb1422e39c313-abogki552867473-4k"
+EXPECTED_WALT_BUILD_ID="863d09ca8f4e1e9d130c1835fc2f1bd1ec6b8300"
+EXPECTED_SA_BUILD_ID="187be373b480b4e1c76bea60b3e5d1d9629b498b"
 
 # Rotate log (keep current + previous only)
 [ -f "$LOG_FILE" ] && /system/bin/mv -f "$LOG_FILE" "$PREV_LOG" 2>/dev/null
@@ -27,6 +29,23 @@ self_disable() {
     echo "reason=$1" > "$DISABLE_MARKER" 2>/dev/null
     /system/bin/chmod 0644 "$DISABLE_MARKER" 2>/dev/null
     /system/bin/sync
+}
+
+# Read 20-byte SHA-1 GNU Build ID from 36-byte ELF note (12-byte Nhdr + "GNU\0" + 20-byte SHA-1)
+read_mod_build_id() {
+    _note="/sys/module/$1/notes/.note.gnu.build-id"
+    MOD_BUILD_ID=""
+    [ -r "$_note" ] || return 1
+    _raw="$(/system/bin/od -v -An -tx1 "$_note" 2>/dev/null | /system/bin/tr -d ' \n\t\r' | /system/bin/tr 'A-F' 'a-f')"
+    case "$_raw" in
+        040000001400000003000000474e5500*)
+            MOD_BUILD_ID="${_raw#040000001400000003000000474e5500}"
+            ;;
+        *)
+            MOD_BUILD_ID="$_raw"
+            ;;
+    esac
+    [ -n "$MOD_BUILD_ID" ]
 }
 
 BOOT_ID="$(/system/bin/cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
@@ -53,6 +72,39 @@ fi
 
 if [ -d /sys/module/gt7pro_scx ]; then
     log_msg "RESULT=ALREADY_LOADED"
+    exit 0
+fi
+
+# Verify Stage-1 vendor_boot prerequisites and exact ELF Build IDs (fail-closed on small OTA drift)
+WALT_PRESENT=0
+SA_PRESENT=0
+[ -d /sys/module/sched_walt ] && WALT_PRESENT=1
+[ -d /sys/module/oplus_bsp_sched_assist ] && SA_PRESENT=1
+WALT_BUILD_ID=""
+SA_BUILD_ID=""
+if [ "$WALT_PRESENT" -eq 1 ]; then
+    read_mod_build_id sched_walt && WALT_BUILD_ID="$MOD_BUILD_ID"
+fi
+if [ "$SA_PRESENT" -eq 1 ]; then
+    read_mod_build_id oplus_bsp_sched_assist && SA_BUILD_ID="$MOD_BUILD_ID"
+fi
+log_msg "deps: sched_walt=${WALT_PRESENT}(${WALT_BUILD_ID:-na}) oplus_bsp_sched_assist=${SA_PRESENT}(${SA_BUILD_ID:-na})"
+
+if [ "$WALT_PRESENT" -ne 1 ] || [ "$SA_PRESENT" -ne 1 ]; then
+    log_msg "RESULT=FAILED stage=dep_gate reason=missing_vendor_module walt=$WALT_PRESENT sa=$SA_PRESENT"
+    self_disable "missing_vendor_module"
+    exit 0
+fi
+
+if [ "$WALT_BUILD_ID" != "$EXPECTED_WALT_BUILD_ID" ]; then
+    log_msg "RESULT=FAILED stage=build_id_gate module=sched_walt expected=$EXPECTED_WALT_BUILD_ID actual=${WALT_BUILD_ID:-unavailable}"
+    self_disable "walt_build_id_mismatch:${WALT_BUILD_ID:-unavailable}"
+    exit 0
+fi
+
+if [ "$SA_BUILD_ID" != "$EXPECTED_SA_BUILD_ID" ]; then
+    log_msg "RESULT=FAILED stage=build_id_gate module=oplus_bsp_sched_assist expected=$EXPECTED_SA_BUILD_ID actual=${SA_BUILD_ID:-unavailable}"
+    self_disable "sa_build_id_mismatch:${SA_BUILD_ID:-unavailable}"
     exit 0
 fi
 

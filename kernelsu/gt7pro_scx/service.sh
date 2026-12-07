@@ -66,36 +66,87 @@ if [ -f "$REENABLE_MARKER" ]; then
     log_msg "cleared stale reenable marker marker_boot_id=${REENABLE_BOOT_ID:-empty}"
 fi
 
-# Verify boot guard belongs to current boot
-if [ -f "$LOAD_GUARD" ]; then
-    GUARD_BOOT_ID="$(sed -n 's/^boot_id=//p' "$LOAD_GUARD" 2>/dev/null | head -n 1)"
-    if [ -n "$GUARD_BOOT_ID" ] && [ "$GUARD_BOOT_ID" != "$BOOT_ID" ]; then
-        log_msg "RESULT=FAILED reason=guard_boot_id_mismatch guard=$GUARD_BOOT_ID cur=$BOOT_ID"
-        self_disable "guard_boot_id_mismatch"
-        exit 0
-    fi
+# Strictly verify boot transaction guard exists and belongs to current boot
+if [ ! -f "$LOAD_GUARD" ]; then
+    log_msg "RESULT=FAILED stage=guard_check reason=guard_missing cur=${BOOT_ID:-unknown}"
+    self_disable "guard_missing"
+    exit 0
 fi
+GUARD_BOOT_ID="$(sed -n 's/^boot_id=//p' "$LOAD_GUARD" 2>/dev/null | head -n 1)"
+if [ -z "$BOOT_ID" ] || [ -z "$GUARD_BOOT_ID" ] || [ "$GUARD_BOOT_ID" != "$BOOT_ID" ]; then
+    log_msg "RESULT=FAILED stage=guard_check reason=guard_boot_id_mismatch guard=${GUARD_BOOT_ID:-empty} cur=${BOOT_ID:-unknown}"
+    rm -f "$LOAD_GUARD" 2>/dev/null
+    self_disable "guard_boot_id_mismatch"
+    exit 0
+fi
+
+check_uint_ge() {
+    case "$1" in
+        ""|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -ge "$2" ]
+}
 
 # Multi-dimensional live verification
 MOD_RESIDENT=0
 PROC_OK=0
 ES4G_OK=0
 SCX_GOV_OK=0
+DTBO_NATIVE=0
 
 [ -d /sys/module/gt7pro_scx ] && MOD_RESIDENT=1
 [ -f /proc/hmbird_sched/scx_enable ] && PROC_OK=1
 [ -d /proc/game_opt/es4g ] && ES4G_OK=1
-grep -qw scx /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors 2>/dev/null && SCX_GOV_OK=1
+[ -d /proc/device-tree/soc/oplus,hmbird/version_type ] && DTBO_NATIVE=1
 
+POLICY_COUNT=0
+POLICY_FAIL=0
+POLICY_GOVS=""
+for _pdir in /sys/devices/system/cpu/cpufreq/policy*; do
+    [ -d "$_pdir" ] || continue
+    POLICY_COUNT=$((POLICY_COUNT + 1))
+    _pname="${_pdir##*/}"
+    _cur_gov="$(cat "$_pdir/scaling_governor" 2>/dev/null)"
+    if [ -z "$POLICY_GOVS" ]; then
+        POLICY_GOVS="${_pname}=${_cur_gov:-na}"
+    else
+        POLICY_GOVS="${POLICY_GOVS},${_pname}=${_cur_gov:-na}"
+    fi
+    if ! grep -qw scx "$_pdir/scaling_available_governors" 2>/dev/null; then
+        POLICY_FAIL=$((POLICY_FAIL + 1))
+    fi
+done
+if [ "$POLICY_COUNT" -ge 1 ] && [ "$POLICY_FAIL" -eq 0 ]; then
+    SCX_GOV_OK=1
+fi
+
+SCX_ENABLE="$(cat /proc/hmbird_sched/scx_enable 2>/dev/null)"
 DT_HITS="$(cat /sys/module/gt7pro_scx/parameters/dt_hits 2>/dev/null)"
 PROC_CNT="$(cat /sys/module/gt7pro_scx/parameters/proc_entries_created 2>/dev/null)"
+ST_INITED="$(cat /sys/module/gt7pro_scx/parameters/shadow_tick_inited 2>/dev/null)"
+WALT_OPS="$(cat /sys/module/gt7pro_scx/parameters/walt_ops_patched 2>/dev/null)"
+SA_OPS="$(cat /sys/module/gt7pro_scx/parameters/sa_ops_patched 2>/dev/null)"
 HRQ_CPUS="$(cat /sys/module/gt7pro_scx/parameters/hrq_cpus_patched 2>/dev/null)"
 WALT_VER="$(cat /sys/module/gt7pro_scx/parameters/walt_ver_patched 2>/dev/null)"
 SA_VER="$(cat /sys/module/gt7pro_scx/parameters/sa_ver_patched 2>/dev/null)"
 
-log_msg "checks: resident=$MOD_RESIDENT proc=$PROC_OK es4g=$ES4G_OK scx_gov=$SCX_GOV_OK dt_hits=${DT_HITS:-na} proc_cnt=${PROC_CNT:-na} hrq=${HRQ_CPUS:-na} walt_ver=${WALT_VER:-na} sa_ver=${SA_VER:-na}"
+PATCH_OK=1
+if [ "$DTBO_NATIVE" -eq 0 ]; then
+    # Stock DTBO: enforce full patch-counter acceptance
+    if [ "$PROC_CNT" != "38" ]; then PATCH_OK=0; fi
+    if [ "$ST_INITED" != "Y" ]; then PATCH_OK=0; fi
+    if [ "$WALT_OPS" != "Y" ]; then PATCH_OK=0; fi
+    if [ "$SA_OPS" != "Y" ]; then PATCH_OK=0; fi
+    if ! check_uint_ge "$HRQ_CPUS" 1; then PATCH_OK=0; fi
+    if ! check_uint_ge "$WALT_VER" 1; then PATCH_OK=0; fi
+    if ! check_uint_ge "$SA_VER" 1; then PATCH_OK=0; fi
+    if ! check_uint_ge "$DT_HITS" 1; then PATCH_OK=0; fi
+fi
 
-if [ "$MOD_RESIDENT" -ne 1 ] || [ "$PROC_OK" -ne 1 ] || [ "$ES4G_OK" -ne 1 ] || [ "$SCX_GOV_OK" -ne 1 ]; then
+log_msg "checks: dtbo_native=$DTBO_NATIVE resident=$MOD_RESIDENT proc=$PROC_OK es4g=$ES4G_OK scx_gov=$SCX_GOV_OK patch_ok=$PATCH_OK scx_enable=${SCX_ENABLE:-na} policies=${POLICY_COUNT}(fail=${POLICY_FAIL}) govs=${POLICY_GOVS:-na}"
+log_msg "params: dt_hits=${DT_HITS:-na} proc_cnt=${PROC_CNT:-na} st_init=${ST_INITED:-na} walt_ops=${WALT_OPS:-na} sa_ops=${SA_OPS:-na} hrq=${HRQ_CPUS:-na} walt_ver=${WALT_VER:-na} sa_ver=${SA_VER:-na}"
+
+if [ "$MOD_RESIDENT" -ne 1 ] || [ "$PROC_OK" -ne 1 ] || [ "$ES4G_OK" -ne 1 ] || [ "$SCX_GOV_OK" -ne 1 ] || [ "$PATCH_OK" -ne 1 ]; then
     log_msg "RESULT=FAILED stage=service_verify"
     rm -f "$LOAD_GUARD" 2>/dev/null
     self_disable "service_verify_failed"
