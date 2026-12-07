@@ -63,10 +63,11 @@ extern int _printk(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define pr_err(fmt, ...)  _printk(KERN_ERR "gt7pro_scx: " fmt, ##__VA_ARGS__)
 
 /* Error codes */
-#define ENOENT  2
-#define ENOMEM  12
-#define EFAULT  14
-#define EINVAL  22
+#define ENOENT    2
+#define ENOMEM    12
+#define EFAULT    14
+#define EINVAL    22
+#define EOVERFLOW 75
 
 /* ARM64 pt_regs */
 struct pt_regs {
@@ -136,15 +137,17 @@ extern void unregister_kprobe(struct kprobe *p);
 extern int register_kretprobe(struct kretprobe *rp);
 extern void unregister_kretprobe(struct kretprobe *rp);
 
-/* Device Tree (binary-verified from vmlinux of_find_property / of_property_read_string) */
+/* Device Tree (binary-verified from vmlinux of_find_property / of_property_read_string;
+ * padded to 0x60 bytes to cover trailing CONFIG_OF_KOBJ=y bin_attribute fields) */
 struct property {
 	char *name;
 	int length;
 	int pad0;
 	void *value;
 	struct property *next;
-	u8 pad1[0x10];
+	u8 pad1[0x60 - 0x20];
 };
+_Static_assert(sizeof(struct property) == 0x60, "struct property size");
 _Static_assert(__builtin_offsetof(struct property, name) == 0x00, "property.name offset");
 _Static_assert(__builtin_offsetof(struct property, length) == 0x08, "property.length offset");
 _Static_assert(__builtin_offsetof(struct property, value) == 0x10, "property.value offset");
@@ -174,7 +177,7 @@ extern struct proc_dir_entry *proc_create_data(const char *name, umode_t mode,
 					       struct proc_dir_entry *parent,
 					       const struct proc_ops *proc_ops,
 					       void *data);
-extern void remove_proc_subtree(const char *name, struct proc_dir_entry *parent);
+extern int remove_proc_subtree(const char *name, struct proc_dir_entry *parent);
 
 /* Kernel string & memory helpers */
 extern int strcmp(const char *cs, const char *ct);

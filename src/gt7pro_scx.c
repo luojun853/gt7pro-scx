@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * gt7pro_scx - Realme GT7 Pro (RMX5010, 6.6.118) HMBIRD_OGKI / SCX enabler LKM
- * Iteration 4: Complete Scheme-A kernel-side enabler:
+ * Scheme-A kernel-side enabler:
  *   1. kretprobe on of_find_node_opts_by_path -> virtual HMBIRD_OGKI DT node
  *      (for Stage-3 vendor_dlkm modules: oplus_bsp_game_opt, oplus_bsp_sched_ext,
  *       msm_drm, oplus_bsp_synaptics_tcm2).
- *   2. Reconstruct /proc/hmbird_sched (all 38 entries verified against 6.6.118 Image)
- *      and run shadow_tick_timer_init() + shadow_tick_timer_init_flag = 1.
+ *   2. Initialize shadow_tick_timer_init() + shadow_tick_timer_init_flag = 1,
+ *      then reconstruct /proc/hmbird_sched (all 38 entries verified against 6.6.118 Image).
  *   3. Patch Stage-1 vendor_boot modules (sched_walt & oplus_bsp_sched_assist):
- *      verify originals -> populate hmbird_ops, sa_hmbird_ops, per-CPU hrq pointers
- *      -> smp_wmb() -> flip all hmbird_version_type caches to HMBIRD_OGKI_VERSION (2).
+ *      pre-validate originals -> populate hmbird_ops, sa_hmbird_ops, per-CPU hrq pointers
+ *      -> synchronize_rcu() -> flip all hmbird_version_type caches to HMBIRD_OGKI_VERSION (2).
  */
 #include "kabi_gt7pro.h"
 
@@ -325,6 +325,7 @@ int vmlinux_ksym_collect_cb(void *data, const char *name, unsigned long addr)
 struct mod_collect_ctx {
 	unsigned long hmbird_ver_addrs[16];
 	unsigned int hmbird_ver_cnt;
+	bool ver_overflow;
 	unsigned long hmbird_ops_addr;
 	unsigned long sa_hmbird_ops_addr;
 	unsigned long walt_rq_addr;
@@ -340,6 +341,8 @@ int mod_ksym_collect_cb(void *data, const char *name, unsigned long addr)
 	if (strcmp(name, "hmbird_version_type") == 0) {
 		if (ctx->hmbird_ver_cnt < ARRAY_SIZE(ctx->hmbird_ver_addrs))
 			ctx->hmbird_ver_addrs[ctx->hmbird_ver_cnt++] = addr;
+		else
+			ctx->ver_overflow = true;
 	} else if (strcmp(name, "hmbird_ops") == 0 && !ctx->hmbird_ops_addr) {
 		ctx->hmbird_ops_addr = addr;
 	} else if (strcmp(name, "sa_hmbird_ops") == 0 && !ctx->sa_hmbird_ops_addr) {
@@ -565,6 +568,14 @@ static int validate_vendor_boot_modules(void)
 
 	iter_mod_syms("sched_walt", mod_ksym_collect_cb, &g_vplan.walt_ctx);
 	iter_mod_syms("oplus_bsp_sched_assist", mod_ksym_collect_cb, &g_vplan.sa_ctx);
+
+	if (g_vplan.walt_ctx.ver_overflow || g_vplan.sa_ctx.ver_overflow) {
+		pr_err("hmbird_version_type symbol table overflow (walt_overflow=%d sa_overflow=%d max=%zu)\n",
+		       (int)g_vplan.walt_ctx.ver_overflow,
+		       (int)g_vplan.sa_ctx.ver_overflow,
+		       ARRAY_SIZE(g_vplan.walt_ctx.hmbird_ver_addrs));
+		return -EOVERFLOW;
+	}
 
 	if (!g_vplan.walt_ctx.hmbird_ops_addr || !g_vplan.walt_ctx.walt_rq_addr ||
 	    g_vplan.walt_ctx.hmbird_ver_cnt == 0) {
