@@ -409,11 +409,25 @@ err_proc:
 	return -ENOMEM;
 }
 
+static bool is_valid_cpu_ops(u64 ptr, const u64 cpu_ops[32], u32 cpu_mask)
+{
+	int c;
+
+	if (!ptr)
+		return false;
+	for (c = 0; c < 32; c++) {
+		if ((cpu_mask & (1U << c)) && cpu_ops[c] == ptr)
+			return true;
+	}
+	return false;
+}
+
 static int patch_vendor_boot_modules(void)
 {
 	struct mod_collect_ctx walt_ctx, sa_ctx;
 	u64 canonical_ops = 0;
 	u64 walt_ops_cur = 0, sa_ops_cur = 0;
+	u64 cpu_ops[32];
 	u64 cpu_hrq[32];
 	u64 cpu_wrq[32];
 	u32 cpu_mask = 0;
@@ -425,6 +439,7 @@ static int patch_vendor_boot_modules(void)
 	for (size_t k = 0; k < sizeof(sa_ctx); k++)
 		((u8 *)&sa_ctx)[k] = 0;
 	for (cpu = 0; cpu < 32; cpu++) {
+		cpu_ops[cpu] = 0;
 		cpu_hrq[cpu] = 0;
 		cpu_wrq[cpu] = 0;
 	}
@@ -486,6 +501,7 @@ static int patch_vendor_boot_modules(void)
 			return -EINVAL;
 		}
 
+		cpu_ops[cpu] = ops_p;
 		cpu_hrq[cpu] = hrq_p;
 		cpu_wrq[cpu] = wrq_addr;
 		cpu_mask |= (1U << cpu);
@@ -498,11 +514,11 @@ static int patch_vendor_boot_modules(void)
 	    copy_from_kernel_nofault(&sa_ops_cur, (const void *)sa_ctx.sa_hmbird_ops_addr, sizeof(sa_ops_cur)) != 0)
 		return -EFAULT;
 
-	if (walt_ops_cur != 0 && walt_ops_cur != canonical_ops) {
+	if (walt_ops_cur != 0 && !is_valid_cpu_ops(walt_ops_cur, cpu_ops, cpu_mask)) {
 		pr_err("unexpected sched_walt:hmbird_ops=%px\n", (void *)walt_ops_cur);
 		return -EINVAL;
 	}
-	if (sa_ops_cur != 0 && sa_ops_cur != canonical_ops) {
+	if (sa_ops_cur != 0 && !is_valid_cpu_ops(sa_ops_cur, cpu_ops, cpu_mask)) {
 		pr_err("unexpected sched_assist:sa_hmbird_ops=%px\n", (void *)sa_ops_cur);
 		return -EINVAL;
 	}
