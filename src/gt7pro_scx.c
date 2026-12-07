@@ -341,6 +341,7 @@ static int resolve_and_validate_vmlinux(u32 *out_vm_ver)
 
 	if (!g_vctx.vm_hmbird_ver_addr || !g_vctx.shadow_tick_init_fn ||
 	    !g_vctx.shadow_tick_flag_addr || !g_vctx.scx_enable_addr ||
+	    !g_vctx.highres_tick_ctrl_addr ||
 	    !g_vctx.runqueues_addr || !g_vctx.hmbird_module_loaded_addr) {
 		pr_err("missing core vmlinux symbols\n");
 		return -ENOENT;
@@ -377,15 +378,42 @@ static int resolve_and_validate_vmlinux(u32 *out_vm_ver)
 static int setup_vmlinux_control_plane(u32 vm_ver)
 {
 	struct proc_dir_entry *dirs[3] = { NULL, NULL, NULL };
+	u32 highres_ctrl = 0;
 	u8 st_flag = 0;
 	size_t i;
-	int err = -ENOMEM;
 
 	if (vm_ver == HMBIRD_OGKI_VERSION) {
 		pr_info("vmlinux already HMBIRD_OGKI_VERSION; skipping procfs/shadow_tick rebuild\n");
 		return 0;
 	}
 	orig_vm_hmbird_ver = vm_ver;
+
+	/*
+	 * Verify highres_tick_ctrl == 0 and initialize per_cpu(stt) BEFORE
+	 * exposing /proc/hmbird_sched so sched_switch_handler() can never
+	 * observe highres_tick_ctrl != 0 against uninitialized hrtimers.
+	 */
+	if (copy_from_kernel_nofault(&highres_ctrl,
+				     (const void *)g_vctx.highres_tick_ctrl_addr,
+				     sizeof(highres_ctrl)) != 0)
+		return -EFAULT;
+	if (highres_ctrl != 0) {
+		pr_err("unexpected highres_tick_ctrl=%u before shadow_tick init; aborting\n",
+		       highres_ctrl);
+		return -EINVAL;
+	}
+
+	if (copy_from_kernel_nofault(&st_flag,
+				     (const void *)g_vctx.shadow_tick_flag_addr,
+				     sizeof(st_flag)) != 0)
+		return -EFAULT;
+
+	if (st_flag == 0) {
+		call_shadow_tick_timer_init((shadow_tick_timer_init_fn)g_vctx.shadow_tick_init_fn);
+		smp_wmb();
+		WRITE_ONCE(*(u8 *)g_vctx.shadow_tick_flag_addr, 1);
+		WRITE_ONCE(shadow_tick_inited, true);
+	}
 
 	dirs[DIR_ROOT] = proc_mkdir("hmbird_sched", NULL);
 	if (!dirs[DIR_ROOT])
@@ -412,28 +440,17 @@ static int setup_vmlinux_control_plane(u32 vm_ver)
 	}
 	we_created_procfs = true;
 
-	if (copy_from_kernel_nofault(&st_flag, (const void *)g_vctx.shadow_tick_flag_addr, sizeof(st_flag)) != 0) {
-		err = -EFAULT;
-		goto err_proc;
-	}
-
-	if (st_flag == 0) {
-		call_shadow_tick_timer_init((shadow_tick_timer_init_fn)g_vctx.shadow_tick_init_fn);
-		smp_wmb();
-		WRITE_ONCE(*(u8 *)g_vctx.shadow_tick_flag_addr, 1);
-		WRITE_ONCE(shadow_tick_inited, true);
-	}
-
 	smp_wmb();
 	WRITE_ONCE(*(u32 *)g_vctx.vm_hmbird_ver_addr, HMBIRD_OGKI_VERSION);
 	we_patched_vm_ver = true;
 	return 0;
 
 err_proc:
+	/* Keep shadow_tick_timer_init_flag intact (never zero per_cpu(stt) flag) */
 	remove_proc_subtree("hmbird_sched", NULL);
 	WRITE_ONCE(proc_entries_created, 0);
 	we_created_procfs = false;
-	return err;
+	return -ENOMEM;
 }
 
 static bool is_valid_cpu_ops(u64 ptr, const u64 cpu_ops[32], u32 cpu_mask)
