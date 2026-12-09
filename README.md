@@ -1,6 +1,6 @@
 # gt7pro_scx — 真我 GT7 Pro（RMX5010）原厂 DTBO 免刷分区风驰调度（HMBIRD_OGKI / SCX）模块
 
-基于 **方案 A** 开发：利用原版 KernelSU（`ksud 3.3.1+`）内置的 `initrc` 注入机制，在 `on early-init`（早于 `vendor.modprobe` 加载 `vendor_dlkm` 模块）加载定制内核模块 `gt7pro_scx.ko`，**全程不刷写 `dtbo` / `boot` / `vendor_boot` / `vendor_dlkm` 任何分区**，禁用或卸载重启后 100% 恢复原厂状态。
+利用原版 KernelSU（`ksud 3.3.1+`）内置的 `initrc` 注入机制，在 `on early-init`（早于 `vendor.modprobe` 加载 `vendor_dlkm` 模块）加载定制内核模块 `gt7pro_scx.ko`，**全程不刷写 `dtbo` / `boot` / `vendor_boot` / `vendor_dlkm` 任何分区**，禁用或卸载重启后 100% 恢复原厂状态。
 
 ## 适用基线（严格门禁）
 
