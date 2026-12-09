@@ -30,7 +30,7 @@
 
 - **发布版本**：`v1.1.0`（`versionCode 110`）
 - **KernelSU 模块包**：`out/gt7pro_scx-KernelSU.zip`
-  - SHA-256：`ccd6b60956d821ae9e3a666a390a1bac7c3d40a6472366053e4234b5ab3fb1d6`
+  - SHA-256：`478d4b45c2269ffff06a32d68c7d684d54e3aacf19cf80770e7fad29dfd64b0e`
 - **内核模块本体**：`out/gt7pro_scx.ko`
   - SHA-256：`070c0d35323c66e84fdc683784254dc52efb08833d94ca332965be84c8caa3df`
 
