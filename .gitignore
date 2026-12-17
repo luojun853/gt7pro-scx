@@ -4,6 +4,7 @@
 
 # Tool-extracted device baselines, reference kernel sources, and generated ABI/CRC files
 /baseline/
+/baseline_new/
 /abi/
 /crc/
 /ref_src/
@@ -21,6 +22,7 @@
 # Local analysis and review reports
 /feasibility_report.md
 /code_review.md
+/kernel_adaptation_report.md
 
 # Runtime logs, Python cache, and editor temporary files
 *.log

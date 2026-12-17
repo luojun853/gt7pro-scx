@@ -16,9 +16,26 @@ CONF_FILE="$STAGE_DIR/profile.conf"
 PROP_FILE="$STAGE_DIR/module.prop"
 DMESG_FILTER='gt7pro_scx|hmbird|sched_walt|sched_assist|game_opt|scx'
 
-EXPECTED_KERNEL_RELEASE="6.6.118-android15-8-gb1422e39c313-abogki552867473-4k"
-EXPECTED_WALT_BUILD_ID="863d09ca8f4e1e9d130c1835fc2f1bd1ec6b8300"
-EXPECTED_SA_BUILD_ID="187be373b480b4e1c76bea60b3e5d1d9629b498b"
+SUPPORTED_KERNEL_RELEASES="6.6.118-android15-8-gb1422e39c313-abogki552867473-4k 6.6.118-android15-8-ge10635625ae9-abogki577807702-4k"
+
+# Select the exact baseline tuple for the running kernel. The legacy OTA and
+# the new OTA share one LKM ABI, but the build-id gate must be tuple-consistent.
+select_baseline() {
+    case "$1" in
+        6.6.118-android15-8-gb1422e39c313-abogki552867473-4k)
+            EXPECTED_WALT_BUILD_ID="863d09ca8f4e1e9d130c1835fc2f1bd1ec6b8300"
+            EXPECTED_SA_BUILD_ID="187be373b480b4e1c76bea60b3e5d1d9629b498b"
+            ;;
+        6.6.118-android15-8-ge10635625ae9-abogki577807702-4k)
+            EXPECTED_WALT_BUILD_ID="10795ad08d75549dfc5f4b2643920d7488f42b2b"
+            EXPECTED_SA_BUILD_ID="24d5b8c5ad4380096ddc4cf670de997c24055660"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    return 0
+}
 
 # Rotate log (keep current + previous only)
 [ -f "$LOG_FILE" ] && /system/bin/mv -f "$LOG_FILE" "$PREV_LOG" 2>/dev/null
@@ -86,8 +103,8 @@ if [ -f "$DISABLE_MARKER" ]; then
     exit 0
 fi
 
-if [ "$CURRENT_REL" != "$EXPECTED_KERNEL_RELEASE" ]; then
-    log_msg "RESULT=FAILED stage=kernel_gate expected=$EXPECTED_KERNEL_RELEASE actual=${CURRENT_REL:-unknown}"
+if ! select_baseline "$CURRENT_REL"; then
+    log_msg "RESULT=FAILED stage=kernel_gate expected=$SUPPORTED_KERNEL_RELEASES actual=${CURRENT_REL:-unknown}"
     self_disable "kernel_mismatch:${CURRENT_REL:-unknown}"
     exit 0
 fi

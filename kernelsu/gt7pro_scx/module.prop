@@ -1,6 +1,6 @@
 id=gt7pro_scx
 name=GT7 Pro SCX Enabler
-version=1.1.0
-versionCode=110
+version=1.2.0
+versionCode=120
 author=luojun853
-description=Systemless HMBIRD_OGKI enabler for Realme GT7 Pro (RMX5010, 6.6.118).
+description=Systemless HMBIRD_OGKI enabler for Realme GT7 Pro (RMX5010, 6.6.118, dual-baseline).

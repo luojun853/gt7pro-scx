@@ -2,20 +2,25 @@
 
 利用原版 KernelSU（`ksud 3.3.1+`）内置的 `initrc` 注入机制，在 `on early-init`（早于 `vendor.modprobe` 加载 `vendor_dlkm` 模块）加载定制内核模块 `gt7pro_scx.ko`，**全程不刷写 `dtbo` / `boot` / `vendor_boot` / `vendor_dlkm` 任何分区**，禁用或卸载重启后 100% 恢复原厂状态。
 
-## 适用基线（严格门禁）
+## 适用基线（双基线支持，严格门禁）
 
-- **模块版本**：`v1.1.0`（`versionCode 110`）
+- **模块版本**：`v1.2.0`（`versionCode 120`）
 - **机型**：Realme GT7 Pro（`RMX5010`）
-- **内核 Release**：`6.6.118-android15-8-gb1422e39c313-abogki552867473-4k`
-- **构建指纹**：`realme/RMX5010/RE6018L1:17/CP2A.260605.016/V.24a9dae_24041f_2235b3:user/release-keys`（安装时若不一致会给出提示，仍以原厂 KO Build ID 精确匹配为硬门禁）
-- **原厂调度 KO ELF Build ID（SHA-1）**：
-  - `sched_walt`：`863d09ca8f4e1e9d130c1835fc2f1bd1ec6b8300`
-  - `oplus_bsp_sched_assist`：`187be373b480b4e1c76bea60b3e5d1d9629b498b`
-- **ABI 基线**：`vermagic=6.6.118-android15-8-o-4k SMP preempt mod_unload modversions aarch64`，KCFI 开启（未启用整数规范化），PAC-RET → SCS（`.init.eh_frame`）
+- **支持的内核基线（二选一；内核 Release、构建指纹、原厂 KO Build ID 必须整组匹配）**：
+
+| 基线 | 内核 Release | 构建指纹 | `sched_walt` Build ID | `oplus_bsp_sched_assist` Build ID |
+|---|---|---|---|---|
+| 旧 OTA（v1.1.0 基线） | `6.6.118-android15-8-gb1422e39c313-abogki552867473-4k` | `realme/RMX5010/RE6018L1:17/CP2A.260605.016/V.24a9dae_24041f_2235b3:user/release-keys` | `863d09ca8f4e1e9d130c1835fc2f1bd1ec6b8300` | `187be373b480b4e1c76bea60b3e5d1d9629b498b` |
+| 新 OTA（v1.2.0 新增） | `6.6.118-android15-8-ge10635625ae9-abogki577807702-4k` | `realme/RMX5010/RE6018L1:17/CP2A.260605.016/V.4a5315c-22e06f4-22e06f7:user/release-keys` | `10795ad08d75549dfc5f4b2643920d7488f42b2b` | `24d5b8c5ad4380096ddc4cf670de997c24055660` |
+
+- **ABI 基线（新旧两代共用同一份）**：`vermagic=6.6.118-android15-8-o-4k SMP preempt mod_unload modversions aarch64`，KCFI 开启（未启用整数规范化），PAC-RET → SCS（`.init.eh_frame`）
 - **Root 环境**：原版 KernelSU（`ksud 3.3.1+`，支持 `initrc`）+ 原厂 DTBO（无 `/soc/oplus,hmbird/version_type` 节点；若已存在该 DTBO 节点，LKM 与验收脚本会自动切入幂等 no-op 安全模式）
 
+> [!NOTE]
+> 新旧两代 `6.6.118-android15-8` 内核 ABI 完全一致（9116 个 vmlinux 导出符号 CRC、KCFI type ID、全部结构体偏移逐项比对 0 差异），**同一份 `gt7pro_scx.ko` 同时兼容旧版与新内核**；`customize.sh` / `early_load.sh` 按内核 Release → 构建指纹 → 原厂 KO Build ID 的完整元组做双基线白名单门禁。完整取证见 [kernel_adaptation_report.md](kernel_adaptation_report.md)。
+
 > [!CAUTION]
-> 跨内核版本或同内核小 OTA 更新原厂调度 KO 后，`customize.sh` 与 `early_load.sh` 的**内核 Release + 原厂 KO Build ID 双重门禁**会自动拦截并自禁用模块，不会加载偏移不匹配的 `.ko`。升级系统后需按新内核与新原厂 KO 重新提取基线并编译。
+> 除上述两条基线的元组外，其余任何内核版本/小 OTA 仍会被 `customize.sh` 与 `early_load.sh` 的**内核 Release + 原厂 KO Build ID 双重门禁**自动拦截并自禁用，不会加载偏移不匹配的 `.ko`。
 
 ## 核心机制
 
@@ -28,9 +33,10 @@
 
 ## 交付产物与校验
 
-- **发布版本**：`v1.1.0`（`versionCode 110`）
+- **发布版本**：`v1.2.0`（`versionCode 120`）
 - **KernelSU 模块包**：`out/gt7pro_scx-KernelSU.zip`
-  - SHA-256：`478d4b45c2269ffff06a32d68c7d684d54e3aacf19cf80770e7fad29dfd64b0e`
+  - SHA-256：`e55dc1e1d875a05ca4eda6e8bc560a557a2ddc97100e036cd08cb7423896a8c4`
+- **旧版 v1.1.0 包留档**：`out/gt7pro_scx-KernelSU-v1.1.0.zip`（SHA-256：`478d4b45c2269ffff06a32d68c7d684d54e3aacf19cf80770e7fad29dfd64b0e`）
 - **内核模块本体**：`out/gt7pro_scx.ko`
   - SHA-256：`070c0d35323c66e84fdc683784254dc52efb08833d94ca332965be84c8caa3df`
 

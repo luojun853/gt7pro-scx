@@ -2,10 +2,31 @@
 # KernelSU customize.sh - install-time device/kernel gate & /metadata staging
 
 EXPECTED_MODEL="RMX5010"
-EXPECTED_KERNEL_RELEASE="6.6.118-android15-8-gb1422e39c313-abogki552867473-4k"
-EXPECTED_FINGERPRINT="realme/RMX5010/RE6018L1:17/CP2A.260605.016/V.24a9dae_24041f_2235b3:user/release-keys"
-EXPECTED_WALT_BUILD_ID="863d09ca8f4e1e9d130c1835fc2f1bd1ec6b8300"
-EXPECTED_SA_BUILD_ID="187be373b480b4e1c76bea60b3e5d1d9629b498b"
+SUPPORTED_KERNEL_RELEASES="6.6.118-android15-8-gb1422e39c313-abogki552867473-4k 6.6.118-android15-8-ge10635625ae9-abogki577807702-4k"
+
+# Select the exact baseline tuple for the running kernel. Both the legacy OTA
+# baseline and the new OTA baseline are supported with the same LKM ABI; every
+# field must come from one tuple (never mix fields across baselines).
+select_baseline() {
+    case "$1" in
+        6.6.118-android15-8-gb1422e39c313-abogki552867473-4k)
+            BASELINE_ID="CP2A.260605.016/V.24a9dae_24041f_2235b3"
+            EXPECTED_FINGERPRINT="realme/RMX5010/RE6018L1:17/CP2A.260605.016/V.24a9dae_24041f_2235b3:user/release-keys"
+            EXPECTED_WALT_BUILD_ID="863d09ca8f4e1e9d130c1835fc2f1bd1ec6b8300"
+            EXPECTED_SA_BUILD_ID="187be373b480b4e1c76bea60b3e5d1d9629b498b"
+            ;;
+        6.6.118-android15-8-ge10635625ae9-abogki577807702-4k)
+            BASELINE_ID="CP2A.260605.016/V.4a5315c-22e06f4-22e06f7"
+            EXPECTED_FINGERPRINT="realme/RMX5010/RE6018L1:17/CP2A.260605.016/V.4a5315c-22e06f4-22e06f7:user/release-keys"
+            EXPECTED_WALT_BUILD_ID="10795ad08d75549dfc5f4b2643920d7488f42b2b"
+            EXPECTED_SA_BUILD_ID="24d5b8c5ad4380096ddc4cf670de997c24055660"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    return 0
+}
 STAGE_DIR="/metadata/watchdog/ksu/gt7pro_scx"
 KSUD="/data/adb/ksu/bin/ksud"
 
@@ -39,9 +60,10 @@ if [ "$CURRENT_MODEL" != "$EXPECTED_MODEL" ]; then
     abort "! Refusing install: target device is $EXPECTED_MODEL, got ${CURRENT_MODEL:-unknown}"
 fi
 
-if [ "$CURRENT_REL" != "$EXPECTED_KERNEL_RELEASE" ]; then
-    abort "! Refusing install: kernel release mismatch! Expected $EXPECTED_KERNEL_RELEASE, got ${CURRENT_REL:-unknown}"
+if ! select_baseline "$CURRENT_REL"; then
+    abort "! Refusing install: unsupported kernel release ${CURRENT_REL:-unknown} (supported: $SUPPORTED_KERNEL_RELEASES)"
 fi
+ui_print "- Baseline : $BASELINE_ID"
 
 if [ "$CURRENT_FP" != "$EXPECTED_FINGERPRINT" ]; then
     ui_print "! Warning: ro.build.fingerprint differs from baseline ($EXPECTED_FINGERPRINT)"

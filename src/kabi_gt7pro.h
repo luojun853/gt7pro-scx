@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Minimal, binary-verified ARM64 kernel ABI header for Realme GT7 Pro (RMX5010)
- * Kernel: 6.6.118-android15-8-gb1422e39c313-abogki552867473-4k
+ * Kernel: 6.6.118-android15-8 (legacy gb1422e39c313 / new ge10635625ae9)
  *
  * Every offset below has been cross-verified against the live device's
- * vmlinux Image and loaded vendor KOs (see abi/build-manifest.json).
+ * vmlinux Image and loaded vendor KOs (see abi/build-manifest.json and
+ * abi/build-manifest-new.json).
  */
 #ifndef _KABI_GT7PRO_H_
 #define _KABI_GT7PRO_H_
