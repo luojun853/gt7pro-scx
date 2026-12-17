@@ -73,6 +73,10 @@ su -c 'grep . /sys/devices/system/cpu/cpufreq/policy*/scaling_available_governor
 | `walt_ver_patched` / `sa_ver_patched` | `0444` | 已翻转 `hmbird_version_type` 数量（预期 `6` / `4`） |
 
 ### 可选配置（`/data/adb/modules/gt7pro_scx/profile.conf`）
+
+> [!NOTE]
+> **本机型不在风驰云控名单**，系统默认不会在游戏中自动下发开启风驰调度。需要配合 **云控修改模块**、**风驰增强模块**，或修改本模块的可选配置（将 `profile.conf` 的 `SPOOF_PRJNAME` 设为 `1`，把 `ro.boot.prjname` 伪装为 `TARGET_PRJNAME`，默认 `24851`）以在游戏中自动开启风驰调度。
+
 配置文件采用 CRLF 容错的安全正则解析与白名单校验（不直接 `source` 执行）：
 - `SPOOF_PRJNAME=0`：默认关闭（不干扰已有 COSA/游戏模块）；若系统云控需机型白名单可改为 `1`，将在 **`post-fs-data.sh`（Zygote 启动前，仅在正常启用轮次）** 执行 `ksud resetprop ro.boot.prjname "$TARGET_PRJNAME"`（默认 `TARGET_PRJNAME=24851`）。
 - `OBSERVE=0`：改为 `1` 可在下次重启的 `dmesg` 中输出 `dt_hook` 详细命中日志。
