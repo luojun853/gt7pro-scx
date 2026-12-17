@@ -17,7 +17,7 @@
 - **Root 环境**：原版 KernelSU（`ksud 3.3.1+`，支持 `initrc`）+ 原厂 DTBO（无 `/soc/oplus,hmbird/version_type` 节点；若已存在该 DTBO 节点，LKM 与验收脚本会自动切入幂等 no-op 安全模式）
 
 > [!NOTE]
-> 新旧两代 `6.6.118-android15-8` 内核 ABI 完全一致（9116 个 vmlinux 导出符号 CRC、KCFI type ID、全部结构体偏移逐项比对 0 差异），**同一份 `gt7pro_scx.ko` 同时兼容旧版与新内核**；`customize.sh` / `early_load.sh` 按内核 Release → 构建指纹 → 原厂 KO Build ID 的完整元组做双基线白名单门禁。完整取证见 [kernel_adaptation_report.md](kernel_adaptation_report.md)。
+> 新旧两代 `6.6.118-android15-8` 内核 ABI 完全一致（9116 个 vmlinux 导出符号 CRC、KCFI type ID、全部结构体偏移逐项比对 0 差异），**同一份 `gt7pro_scx.ko` 同时兼容旧版与新内核**；`customize.sh` / `early_load.sh` 按内核 Release → 构建指纹 → 原厂 KO Build ID 的完整元组做双基线白名单门禁。
 
 > [!CAUTION]
 > 除上述两条基线的元组外，其余任何内核版本/小 OTA 仍会被 `customize.sh` 与 `early_load.sh` 的**内核 Release + 原厂 KO Build ID 双重门禁**自动拦截并自禁用，不会加载偏移不匹配的 `.ko`。
